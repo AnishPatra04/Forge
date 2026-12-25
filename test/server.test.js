@@ -127,6 +127,37 @@ describe('assistant', () => {
   });
 });
 
+describe('agent route', () => {
+  test('runs tools, answers with citations and logs each step', async () => {
+    server.close();
+    let turn = 0;
+    const call = { name: 'read_span', args: { path: 'src/retry.js', startLine: 1, endLine: 3 } };
+    await start({
+      deps: {
+        generate: async () => {
+          const base = { model: 'm', requestedModel: 'm', usage: { totalTokens: 10 }, truncated: false };
+          return turn++ === 0
+            ? { ...base, text: '', functionCalls: [call], content: { role: 'model', parts: [{ functionCall: call }] } }
+            : { ...base, text: 'It retries [S1].', functionCalls: [], content: {} };
+        },
+      },
+    });
+    const { status, body } = await send('POST', '/api/agent/ask', { question: 'How?', workspaceId: await upload() });
+    assert.equal(status, 200);
+    assert.deepEqual(body.citationsUsed, ['S1']);
+    assert.equal(logs[0].route, 'agent.ask');
+    assert.equal(logs[0].llmCalls, 2);
+    assert.deepEqual(logs[0].steps.map((s) => [s.tool, s.ok]), [['read_span', true]]);
+    assert.equal(logs[0].chunks[0].chunkId, 'src/retry.js:1-3');
+    assert.doesNotMatch(JSON.stringify(logs), /backoff/, 'source code is not logged');
+  });
+
+  test('validates like the assistant', async () => {
+    assert.equal((await send('POST', '/api/agent/ask', { question: '' })).status, 400);
+    assert.equal((await send('POST', '/api/agent/ask', { question: 'q', workspaceId: 'gone' })).status, 409);
+  });
+});
+
 describe('request protection', () => {
   test('excess requests get 429 with Retry-After and never reach the LLM', async () => {
     server.close();

@@ -1,11 +1,12 @@
 import 'dotenv/config';
 import { randomUUID } from 'node:crypto';
-import { realpathSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import express from 'express';
 import { generateGeminiAnswer, getGeminiConfig, GeminiApiError } from './geminiClient.js';
+import { runAgent } from './agent.js';
 import { answerQuestion, DEFAULT_MIN_RERANK_SCORE } from './answer.js';
+import { isDirectRun } from './isDirectRun.js';
 import { createRateLimiter } from './rateLimit.js';
 import { createRequestLog } from './requestLog.js';
 import { createEmbeddingCache } from './retrieval/embeddingCache.js';
@@ -107,6 +108,7 @@ export function createApp(overrides = {}) {
         '/api/health',
         '/api/workspace',
         '/api/assistant/ask',
+        '/api/agent/ask',
         '/api/review/file',
         '/api/review/project-batch',
         '/api/impact/analyze',
@@ -143,10 +145,26 @@ export function createApp(overrides = {}) {
     }
   });
 
-  app.post('/api/assistant/ask', rateLimit, async (req, res) => {
-    const { question, workspaceId, conversationHistory = [], filters = null } = req.body || {};
-    const invalid = (code, error) => res.status(400).json({ ok: false, code, error });
+  /** Code review and change impact validate their own output; this records the model call. */
+  const logModelCall = (route, result) =>
+    logRequest({
+      requestId: randomUUID(),
+      route,
+      ok: true,
+      requestedModel: result.requestedModel,
+      model: result.model,
+      usage: result.usage,
+      truncated: result.truncated,
+      timings: { totalMs: result.latencyMs },
+    });
 
+  /** Checks a question about an indexed workspace. Sends the error itself and returns null. */
+  const readQuestion = (req, res) => {
+    const { question, workspaceId } = req.body || {};
+    const invalid = (code, error) => {
+      res.status(400).json({ ok: false, code, error });
+      return null;
+    };
     if (typeof question !== 'string' || !question.trim()) {
       return invalid('INVALID_REQUEST', 'A non-empty "question" string is required.');
     }
@@ -162,74 +180,95 @@ export function createApp(overrides = {}) {
         '"contextChunks" is no longer accepted. Send the files to PUT /api/workspace and pass "workspaceId".'
       );
     }
-    if (!Array.isArray(conversationHistory)) {
-      return invalid('INVALID_REQUEST', '"conversationHistory" must be an array.');
-    }
-    if (filters !== null && (typeof filters !== 'object' || Array.isArray(filters))) {
-      return invalid('INVALID_REQUEST', '"filters" must be an object.');
-    }
-
     const workspace = typeof workspaceId === 'string' ? store.get(workspaceId) : null;
     if (!workspace) {
-      return res.status(409).json({
+      res.status(409).json({
         ok: false,
         code: 'WORKSPACE_NOT_INDEXED',
         error: 'This workspace is not indexed on the server. Send it to PUT /api/workspace first.',
       });
+      return null;
     }
+    return { workspace, question: question.trim() };
+  };
 
+  /** Runs an LLM request, logs how it went, and turns failures into a structured response. */
+  const respond = async (res, route, details, run) => {
     const requestId = randomUUID();
-    const base = { requestId, route: 'assistant.ask', workspaceId, question: question.trim() };
     const startedAt = performance.now();
+    const elapsed = () => ({ totalMs: Math.round(performance.now() - startedAt) });
     try {
+      const { body, log } = await run();
+      logRequest({ requestId, route, ok: true, timings: elapsed(), ...details, ...log });
+      return res.json({ ok: true, requestId, ...body });
+    } catch (err) {
+      const known = err instanceof GeminiApiError;
+      if (!known) console.error(`[FORGE ${route}] Unexpected error:`, err);
+      const code = known ? err.code : 'INTERNAL_ERROR';
+      logRequest({ requestId, route, ok: false, code, timings: elapsed(), ...details });
+      return res.status(known ? err.status : 500).json({
+        ok: false,
+        code,
+        error: known ? err.message : 'Unexpected server error. See the server log.',
+        ...(known ? { retryable: err.retryable } : {}),
+      });
+    }
+  };
+
+  const describeResult = (result) => ({
+    abstained: result.abstained,
+    abstainReason: result.abstainReason,
+    requestedModel: result.requestedModel,
+    model: result.model,
+    usage: result.usage,
+    timings: result.timings,
+    chunks: result.sources.map((s) => ({
+      chunkId: s.chunkId ?? `${s.filePath}:${s.startLine}-${s.endLine}`,
+      score: s.score,
+      rerankScore: s.rerankScore,
+    })),
+    citationsUsed: result.citationsUsed,
+    invalidCitations: result.invalidCitations,
+    truncated: result.truncated,
+  });
+
+  app.post('/api/assistant/ask', rateLimit, async (req, res) => {
+    const { conversationHistory = [], filters = null } = req.body || {};
+    if (!Array.isArray(conversationHistory)) {
+      return res.status(400).json({
+        ok: false, code: 'INVALID_REQUEST', error: '"conversationHistory" must be an array.',
+      });
+    }
+    if (filters !== null && (typeof filters !== 'object' || Array.isArray(filters))) {
+      return res.status(400).json({
+        ok: false, code: 'INVALID_REQUEST', error: '"filters" must be an object.',
+      });
+    }
+    const asked = readQuestion(req, res);
+    if (!asked) return undefined;
+
+    const { workspace, question } = asked;
+    return respond(res, 'assistant.ask', { workspaceId: workspace.id, question }, async () => {
       const result = await answerQuestion(
         { workspace, question, conversationHistory, filters, signal: abortOnDisconnect(res) },
         { models, generate, minRerankScore }
       );
-      logRequest({
-        ...base,
-        ok: true,
-        abstained: result.abstained,
-        abstainReason: result.abstainReason,
-        requestedModel: result.requestedModel,
-        model: result.model,
-        usage: result.usage,
-        timings: result.timings,
-        retrieval: result.retrieval,
-        chunks: result.sources.map((s) => ({
-          chunkId: s.chunkId,
-          score: s.score,
-          rerankScore: s.rerankScore,
-        })),
-        citationsUsed: result.citationsUsed,
-        invalidCitations: result.invalidCitations,
-        truncated: result.truncated,
-      });
-      return res.json({ ok: true, requestId, ...result });
-    } catch (err) {
-      const known = err instanceof GeminiApiError;
-      logRequest({
-        ...base,
-        ok: false,
-        code: known ? err.code : 'INTERNAL_ERROR',
-        timings: { totalMs: Math.round(performance.now() - startedAt) },
-      });
-      if (known) {
-        return res.status(err.status).json({
-          ok: false,
-          code: err.code,
-          error: err.message,
-          retryable: err.retryable,
-        });
-      }
+      return { body: result, log: { ...describeResult(result), retrieval: result.retrieval } };
+    });
+  });
 
-      console.error('[FORGE Assistant] Unexpected error:', err);
-      return res.status(500).json({
-        ok: false,
-        code: 'INTERNAL_ERROR',
-        error: 'Unexpected server error while generating an answer.',
-      });
-    }
+  app.post('/api/agent/ask', rateLimit, async (req, res) => {
+    const asked = readQuestion(req, res);
+    if (!asked) return undefined;
+
+    const { workspace, question } = asked;
+    return respond(res, 'agent.ask', { workspaceId: workspace.id, question }, async () => {
+      const result = await runAgent(
+        { workspace, question, signal: abortOnDisconnect(res) },
+        { models, generate }
+      );
+      return { body: result, log: { ...describeResult(result), steps: result.steps, llmCalls: result.llmCalls } };
+    });
   });
 
   app.post('/api/review/file', rateLimit, async (req, res) => {
@@ -295,6 +334,7 @@ export function createApp(overrides = {}) {
         responseMimeType: 'application/json',
       });
 
+      logModelCall('review.file', result);
       const validated = parseAndValidateReviewResponse(result.text, allowedFiles);
       if (!validated.ok) {
         return res.status(502).json({
@@ -382,6 +422,7 @@ export function createApp(overrides = {}) {
         responseMimeType: 'application/json',
       });
 
+      logModelCall('review.batch', result);
       const validated = parseAndValidateReviewResponse(result.text, allowedFiles);
       if (!validated.ok) {
         return res.status(502).json({
@@ -478,6 +519,7 @@ export function createApp(overrides = {}) {
         responseMimeType: 'application/json',
       });
 
+      logModelCall('impact.analyze', result);
       const validated = parseAndValidateImpactResponse(
         result.text,
         sanitizedSnippets,
@@ -559,13 +601,7 @@ export function createApp(overrides = {}) {
   return app;
 }
 
-// Start server only when executed directly
-// (compared without case because Windows drive letters vary: c: and C:)
-const realPath = (p) => realpathSync(p).toLowerCase();
-const isDirectRun =
-  process.argv[1] && realPath(process.argv[1]) === realPath(fileURLToPath(import.meta.url));
-
-if (isDirectRun) {
+if (isDirectRun(import.meta.url)) {
   const port = Number.parseInt(process.env.PORT || '3001', 10) || 3001;
   // This machine only, unless HOST says otherwise: there is no login
   const host = process.env.HOST || '127.0.0.1';

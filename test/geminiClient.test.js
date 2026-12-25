@@ -135,6 +135,19 @@ describe('response reporting', () => {
     assert.deepEqual(result.usage, { promptTokens: 10, outputTokens: 5, thoughtsTokens: 90, totalTokens: 105 });
   });
 
+  test('tool calls are returned with the unmodified model turn', async () => {
+    const content = { role: 'model', parts: [{ functionCall: { name: 'f', args: { a: 1 } }, thoughtSignature: 'sig' }] };
+    let sent;
+    const result = await call(
+      async (_u, init) => ((sent = JSON.parse(init.body)), Response.json({ candidates: [{ content, finishReason: 'STOP' }] })),
+      {},
+      { tools: [{ functionDeclarations: [] }], toolConfig: { functionCallingConfig: { mode: 'AUTO' } } }
+    );
+    assert.deepEqual(result.functionCalls, [{ name: 'f', args: { a: 1 } }]);
+    assert.deepEqual(result.content, content);
+    assert.equal(sent.toolConfig.functionCallingConfig.mode, 'AUTO');
+  });
+
   test('cut-off answers are flagged, and empty ones are errors', async () => {
     const cut = (parts) => () => Response.json({ candidates: [{ content: { parts }, finishReason: 'MAX_TOKENS' }] });
     assert.equal((await call(script(cut([{ text: 'half' }])))).truncated, true);

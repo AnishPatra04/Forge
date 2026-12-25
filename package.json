@@ -13,6 +13,7 @@
     "build": "vite build",
     "lint": "oxlint",
     "test": "node --test \"test/**/*.test.js\"",
+    "mcp": "node server/mcp.js",
     "eval": "node eval/run_eval.js",
     "test:live": "node --test test/live/models.js",
     "preview": "vite preview"

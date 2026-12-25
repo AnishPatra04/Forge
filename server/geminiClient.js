@@ -118,12 +118,14 @@ function sleepUntil(ms, signal) {
 function parseGenerateResponse(data, requestedModel) {
   const candidate = data?.candidates?.[0];
   const finishReason = candidate?.finishReason || null;
-  const text = (candidate?.content?.parts || [])
+  const parts = candidate?.content?.parts || [];
+  const functionCalls = parts.filter((p) => p?.functionCall).map((p) => p.functionCall);
+  const text = parts
     .map((p) => (typeof p?.text === 'string' && !p.thought ? p.text : ''))
     .join('')
     .trim();
 
-  if (!text) {
+  if (!text && functionCalls.length === 0) {
     if (finishReason === 'MAX_TOKENS') {
       throw new GeminiApiError(
         'Gemini used its whole output budget before writing an answer. Try a narrower question.',
@@ -142,6 +144,8 @@ function parseGenerateResponse(data, requestedModel) {
   const meta = data.usageMetadata;
   return {
     text,
+    functionCalls,
+    content: candidate.content, // unmodified, to send back in a tool-calling loop
     // Google can route a retired model name to a different model, so report what answered
     model: data.modelVersion || requestedModel,
     requestedModel,
@@ -172,6 +176,8 @@ function parseGenerateResponse(data, requestedModel) {
  * @param {number} [params.maxOutputTokens]
  * @param {string} [params.responseMimeType]
  * @param {AbortSignal} [params.signal] - Aborts when the caller goes away
+ * @param {Array<object>} [params.tools] - Function declarations the model may call
+ * @param {object} [params.toolConfig]
  * @param {string} [params.model] - Overrides GEMINI_MODEL, e.g. for the eval judge
  * @param {object} [deps] - Test seams
  */
@@ -184,6 +190,8 @@ export async function generateGeminiAnswer(
     responseMimeType = undefined,
     signal = undefined,
     model: modelOverride = undefined,
+    tools = undefined,
+    toolConfig = undefined,
   },
   { fetchImpl = globalThis.fetch, random = Math.random, timeoutMs: timeoutOverride } = {}
 ) {
@@ -210,6 +218,7 @@ export async function generateGeminiAnswer(
     body: JSON.stringify({
       systemInstruction,
       contents,
+      ...(tools ? { tools, toolConfig } : {}),
       generationConfig: {
         temperature,
         maxOutputTokens,
@@ -233,7 +242,11 @@ export async function generateGeminiAnswer(
         } catch {
           // Handled below: an unreadable body has no candidates and no error message
         }
-        if (response.ok) return { ...parseGenerateResponse(data, model), attempts: attempt + 1 };
+        if (response.ok) return {
+            ...parseGenerateResponse(data, model),
+            attempts: attempt + 1,
+            latencyMs: Date.now() - startedAt,
+          };
 
         error = toApiError(response, data, model);
         if (!error.retryable || !RETRYABLE_STATUSES.has(response.status)) throw error;
