@@ -309,7 +309,7 @@ export function WorkspaceView() {
 
         {/* Non-blocking Storage Notice (Unavailable or Error) */}
         {storageError && (
-          <div className="p-3.5 rounded-lg bg-warning/10 border border-amber-800/50 text-xs text-foreground flex items-start justify-between gap-3">
+          <div className="p-3.5 rounded-lg bg-warning/10 border border-warning/30 text-xs text-foreground flex items-start justify-between gap-3">
             <div className="flex items-start gap-2.5">
               <AlertCircle className="w-4 h-4 text-warning shrink-0 mt-0.5" />
               <div>

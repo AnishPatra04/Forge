@@ -223,7 +223,7 @@ export function InterviewView() {
       <div className="h-14 border-b border-border bg-card/60 backdrop-blur-md px-4 sm:px-6 flex items-center justify-between shrink-0 z-20 gap-3">
         <div className="flex items-center gap-3 min-w-0">
           <div className="flex items-center gap-2">
-            <div className="p-1.5 rounded-lg bg-indigo-500/10 text-indigo-400 border border-indigo-500/20">
+            <div className="p-1.5 rounded-lg bg-secondary text-primary border border-border">
               <BookOpen className="w-4 h-4" />
             </div>
             <div className="hidden sm:block">
@@ -282,7 +282,7 @@ export function InterviewView() {
               type="button"
               onClick={handleDownloadMarkdown}
               title="Download all questions as Markdown"
-              className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-mono bg-indigo-600 hover:bg-indigo-500 text-white rounded-lg cursor-pointer"
+              className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-mono bg-primary hover:bg-white/90 text-primary-foreground font-semibold rounded-lg transition-colors cursor-pointer"
             >
               <Download className="w-3.5 h-3.5" />
               <span>Download .md</span>
@@ -296,7 +296,7 @@ export function InterviewView() {
         {files.length === 0 ? (
           <div className="h-full min-h-[360px] flex flex-col items-center justify-center p-6 text-center">
             <div className="w-16 h-16 rounded-2xl bg-secondary/80 border border-border flex items-center justify-center mb-4 text-muted-foreground">
-              <BookOpen className="w-8 h-8 opacity-45 text-indigo-400" />
+              <BookOpen className="w-8 h-8 opacity-45 text-muted-foreground" />
             </div>
             <h2 className="text-base font-semibold text-foreground mb-1">No Project Files Loaded</h2>
             <p className="text-xs text-muted-foreground max-w-sm mb-5 leading-relaxed">
@@ -314,7 +314,7 @@ export function InterviewView() {
         ) : questions.length === 0 ? (
           <div className="h-full min-h-[360px] flex flex-col items-center justify-center p-6 text-center">
             <div className="w-16 h-16 rounded-2xl bg-secondary/80 border border-border flex items-center justify-center mb-4 text-muted-foreground">
-              <MessageSquare className="w-8 h-8 opacity-45 text-indigo-400" />
+              <MessageSquare className="w-8 h-8 opacity-45 text-muted-foreground" />
             </div>
             <h2 className="text-base font-semibold text-foreground mb-1">No Interview Questions Available</h2>
             <p className="text-xs text-muted-foreground max-w-md leading-relaxed">
@@ -496,7 +496,7 @@ export function InterviewView() {
                             <span className={`px-2 py-0.5 rounded border font-semibold ${diffBadge}`}>
                               {q.difficulty}
                             </span>
-                            <span className="px-2 py-0.5 rounded bg-indigo-500/10 text-indigo-300 border border-indigo-500/20">
+                            <span className="px-2 py-0.5 rounded bg-secondary text-foreground border border-border">
                               {q.category}
                             </span>
                             {q.moduleLabel && (
@@ -507,7 +507,7 @@ export function InterviewView() {
                             )}
                             {q.filePath && (
                               <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-secondary/70 text-slate-300 border border-border">
-                                <FileCode className="w-3 h-3 text-indigo-400" />
+                                <FileCode className="w-3 h-3 text-muted-foreground" />
                                 <span>
                                   {q.symbolName ? `${q.filePath}:${q.startLine}-${q.endLine}` : q.filePath}
                                 </span>

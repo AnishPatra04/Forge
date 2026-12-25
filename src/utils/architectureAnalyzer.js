@@ -2,12 +2,12 @@ import { getFileExtension, getFileNameFromPath, getFilePath } from '../constants
 import { extractAstMetadata, isAstSupported, resolveFileDependencies } from './astParser.js';
 
 export const ARCHITECTURE_LAYERS = [
-  { id: 'entry', label: 'Entry & App Shell', tier: 0, accent: '#a855f7' },
-  { id: 'presentation', label: 'UI & Presentation', tier: 1, accent: '#6366f1' },
-  { id: 'state_routing', label: 'State & Routing', tier: 2, accent: '#3b82f6' },
-  { id: 'domain_services', label: 'Services & Core Logic', tier: 3, accent: '#10b981' },
-  { id: 'data_storage', label: 'Data & Persistence', tier: 4, accent: '#f59e0b' },
-  { id: 'config_docs', label: 'Config & Docs', tier: 5, accent: '#64748b' },
+  { id: 'entry', label: 'Entry & App Shell', tier: 0, accent: '#EDEDED' },
+  { id: 'presentation', label: 'UI & Presentation', tier: 1, accent: '#D4D4D8' },
+  { id: 'state_routing', label: 'State & Routing', tier: 2, accent: '#A1A1AA' },
+  { id: 'domain_services', label: 'Services & Core Logic', tier: 3, accent: '#8A8B93' },
+  { id: 'data_storage', label: 'Data & Persistence', tier: 4, accent: '#71717A' },
+  { id: 'config_docs', label: 'Config & Docs', tier: 5, accent: '#52525B' },
 ];
 
 const LAYER_BY_ID = new Map(ARCHITECTURE_LAYERS.map((l) => [l.id, l]));

@@ -866,7 +866,7 @@ export function ArchitectureView() {
         {/* Left: Title & Architecture Metrics */}
         <div className="flex items-center gap-3 min-w-0">
           <div className="flex items-center gap-2">
-            <div className="p-1.5 rounded-lg bg-indigo-500/10 text-indigo-400 border border-indigo-500/20">
+            <div className="p-1.5 rounded-lg bg-secondary text-primary border border-border">
               <Layers className="w-4 h-4" />
             </div>
             <div className="hidden sm:block">
@@ -1034,7 +1034,7 @@ export function ArchitectureView() {
         {files.length === 0 ? (
           <div className="absolute inset-0 flex flex-col items-center justify-center p-6 text-center z-10">
             <div className="w-16 h-16 rounded-2xl bg-secondary/80 border border-border flex items-center justify-center mb-4 text-muted-foreground">
-              <Layers className="w-8 h-8 opacity-45 text-indigo-400" />
+              <Layers className="w-8 h-8 opacity-45 text-muted-foreground" />
             </div>
             <h2 className="text-base font-semibold text-foreground mb-1">No Project Files Loaded</h2>
             <p className="text-xs text-muted-foreground max-w-sm mb-5 leading-relaxed">
@@ -1054,7 +1054,7 @@ export function ArchitectureView() {
             <div className="max-w-4xl mx-auto space-y-4">
               <div className="flex flex-wrap items-center justify-between gap-3 p-4 rounded-xl bg-card border border-border">
                 <div className="flex items-center gap-2.5">
-                  <Code2 className="w-4 h-4 text-indigo-400" />
+                  <Code2 className="w-4 h-4 text-primary" />
                   <div>
                     <h2 className="text-xs font-semibold text-foreground">Deterministic Mermaid Specification</h2>
                     <p className="text-[11px] text-muted-foreground font-mono">
@@ -1606,7 +1606,7 @@ export function ArchitectureView() {
                             <button
                               type="button"
                               onClick={() => setSelectedTarget({ type: 'file', id: f.fileId })}
-                              className="text-left text-[11px] text-foreground hover:text-indigo-400 truncate cursor-pointer flex-1"
+                              className="text-left text-[11px] text-foreground hover:text-primary truncate cursor-pointer flex-1"
                               title={f.filePath}
                             >
                               {f.hasDuplicateBasename ? f.filePath : f.fileName}
@@ -1630,7 +1630,7 @@ export function ArchitectureView() {
 
                   {/* Outgoing module dependencies */}
                   <div>
-                    <div className="text-[11px] font-semibold text-indigo-400 uppercase mb-1.5 flex items-center gap-1.5">
+                    <div className="text-[11px] font-semibold text-white uppercase mb-1.5 flex items-center gap-1.5">
                       <ArrowRight className="w-3.5 h-3.5" />
                       <span>Depends On ({selectedDetails.outgoing.length})</span>
                     </div>
@@ -1641,10 +1641,10 @@ export function ArchitectureView() {
                             key={dep.id}
                             type="button"
                             onClick={() => setSelectedTarget({ type: 'module', id: dep.id })}
-                            className="w-full flex items-center justify-between p-2 rounded-lg bg-secondary/50 hover:bg-indigo-500/10 border border-border/80 text-left cursor-pointer"
+                            className="w-full flex items-center justify-between p-2 rounded-lg bg-secondary/50 hover:bg-secondary/90 border border-border/80 text-left cursor-pointer"
                           >
                             <span className="truncate">{dep.label}</span>
-                            <span className="text-[10px] text-indigo-300 shrink-0">{dep.weight} ref{dep.weight === 1 ? '' : 's'}</span>
+                            <span className="text-[10px] text-muted-foreground shrink-0">{dep.weight} ref{dep.weight === 1 ? '' : 's'}</span>
                           </button>
                         ))}
                       </div>
@@ -1760,7 +1760,7 @@ export function ArchitectureView() {
 
               {selectedDetails.type === 'external' && (
                 <div>
-                  <div className="text-[11px] font-semibold text-sky-400 uppercase mb-2">
+                  <div className="text-[11px] font-semibold text-white uppercase mb-2">
                     Used By Workspace Files ({selectedDetails.usedByFiles.length})
                   </div>
                   <div className="space-y-1">
@@ -1769,7 +1769,7 @@ export function ArchitectureView() {
                         key={f.fileId}
                         type="button"
                         onClick={() => setSelectedTarget({ type: 'file', id: f.fileId })}
-                        className="w-full flex items-center justify-between p-2 rounded-lg bg-secondary/50 hover:bg-sky-500/10 border border-border/80 text-left cursor-pointer"
+                        className="w-full flex items-center justify-between p-2 rounded-lg bg-secondary/50 hover:bg-secondary/90 border border-border/80 text-left cursor-pointer"
                       >
                         <span className="truncate">{f.filePath}</span>
                         <span className="text-[10px] text-muted-foreground shrink-0">{f.moduleLabel}</span>
@@ -1787,7 +1787,7 @@ export function ArchitectureView() {
           <div className="absolute bottom-4 right-4 w-72 sm:w-80 max-h-[calc(100%-2rem)] overflow-y-auto p-3.5 rounded-2xl bg-card/90 backdrop-blur-md border border-border shadow-xl z-20 text-xs font-mono space-y-3">
             <div className="flex items-center justify-between pb-1.5 border-b border-border/60">
               <span className="flex items-center gap-1.5 font-semibold text-foreground text-[11px] uppercase">
-                <Sparkles className="w-3.5 h-3.5 text-indigo-400" />
+                <Sparkles className="w-3.5 h-3.5 text-white" />
                 <span>Architecture Highlights</span>
               </span>
               <button
@@ -1814,7 +1814,7 @@ export function ArchitectureView() {
 
                 {coreHubs.length > 0 && (
                   <div>
-                    <div className="text-[10px] text-indigo-400 uppercase font-semibold mb-1">Core Hubs</div>
+                    <div className="text-[10px] text-white uppercase font-semibold mb-1">Core Hubs</div>
                     <div className="space-y-1">
                       {coreHubs.slice(0, 4).map((hub) => (
                         <button
@@ -1827,10 +1827,10 @@ export function ArchitectureView() {
                                 : { type: 'file', id: hub.fileId }
                             )
                           }
-                          className="w-full flex items-center justify-between px-2 py-1 rounded bg-secondary/60 hover:bg-indigo-500/10 text-left cursor-pointer"
+                          className="w-full flex items-center justify-between px-2 py-1 rounded bg-secondary/60 hover:bg-secondary/90 text-left cursor-pointer"
                         >
                           <span className="truncate text-[11px] text-foreground">{hub.filePath}</span>
-                          <span className="text-[10px] text-indigo-300 shrink-0">←{hub.inDegree}</span>
+                          <span className="text-[10px] text-muted-foreground shrink-0">←{hub.inDegree}</span>
                         </button>
                       ))}
                     </div>
