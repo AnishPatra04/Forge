@@ -1,6 +1,7 @@
 import { test, describe, before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
+import { once } from 'node:events';
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -120,6 +121,30 @@ describe('over stdio, with the official MCP client', () => {
     assert.ok(await refused('write_file', { path: 'x' }));
     assert.ok(await refused('read_span', { path: path.join(outside, 'leak.js'), startLine: 1, endLine: 1 }));
     assert.ok(await refused('read_span', { path: '.env', startLine: 1, endLine: 1 }));
+  });
+
+  test('writes nothing but protocol messages to stdout', async () => {
+    const child = spawn(process.execPath, [SERVER, root], {
+      env: { ...process.env, FORGE_LEXICAL_ONLY: '1' },
+      stdio: ['pipe', 'pipe', 'ignore'],
+    });
+    let out = '';
+    child.stdout.on('data', (d) => (out += d));
+    const send = (message) => child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', ...message })}\n`);
+    // An older client's handshake, which must keep working
+    send({
+      id: 1,
+      method: 'initialize',
+      params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'old', version: '1' } },
+    });
+    send({ method: 'notifications/initialized' });
+    send({ id: 2, method: 'tools/call', params: { name: 'search_code', arguments: { query: 'retry' } } });
+    while (!out.includes('"id":2') && child.exitCode === null) await new Promise((r) => setTimeout(r, 20));
+    child.stdin.end();
+    await once(child, 'close');
+    const messages = out.trim().split('\n').map((line) => JSON.parse(line));
+    assert.ok(messages.every((m) => m.jsonrpc === '2.0'));
+    assert.match(messages.find((m) => m.id === 2).result.content[0].text, /src\/retry\.js/);
   });
 
   test('changes nothing in the repository', async () => {
