@@ -5,9 +5,9 @@ import path from 'node:path';
 import {
   chunkFile,
   DEFAULT_MAX_TOKENS,
-  estimateTokens,
   MODEL_TOKEN_LIMIT,
 } from '../src/utils/codeChunker.js';
+import { countTokens } from '../src/utils/wordPiece.js';
 import { extractSymbolChunks } from '../src/utils/symbolChunks.js';
 import { makeFile } from './helpers.js';
 
@@ -17,6 +17,7 @@ const forgeSources = ['src', 'server']
     readdirSync(path.join(ROOT, dir), { recursive: true }).map((f) => path.join(dir, f))
   )
   .concat('README.md', 'package.json', 'index.html')
+  .filter((f) => !f.endsWith('bertVocabulary.js')) // one 250 KB line of data
   .filter((f) => /\.(jsx?|css|md|json|html)$/.test(f))
   .map((f) => makeFile(f.replaceAll('\\', '/'), readFileSync(path.join(ROOT, f), 'utf8')));
 
@@ -32,7 +33,7 @@ function assertSound(file) {
         : lines[c.startLine - 1].slice(c.startColumn, c.endColumn);
     assert.equal(c.content, cited, `${c.chunkId} does not match its cited lines`);
     assert.ok(
-      estimateTokens(c.searchText) <= DEFAULT_MAX_TOKENS,
+      countTokens(c.searchText) <= DEFAULT_MAX_TOKENS,
       `${c.chunkId} is over the token cap`
     );
     assert.ok(!ids.has(c.chunkId), `duplicate chunk id ${c.chunkId}`);
@@ -94,8 +95,35 @@ describe('token cap', () => {
   test('a caller cannot raise the cap above what the model reads', () => {
     const file = makeFile('x.css', Array.from({ length: 400 }, () => 'a { b: c; }').join('\n'));
     for (const c of chunkFile(file, { maxTokens: 99999 })) {
-      assert.ok(estimateTokens(c.searchText) <= MODEL_TOKEN_LIMIT - 2);
+      assert.ok(countTokens(c.searchText) <= MODEL_TOKEN_LIMIT - 2);
     }
+  });
+});
+
+describe('exact token counts', () => {
+  // Expected values were recorded from the real all-MiniLM-L6-v2 tokenizer
+  test('match the real tokenizer on code, symbols and other scripts', () => {
+    for (const [text, expected] of [
+      ['const posSource = kRepulsion', 12],
+      ['日本語のコメント mixed', 9],
+      ['→ ═══ ✓ “q” café naïve İstanbul', 9],
+      ['한국어 텍스트', 15],
+      ['a\u0000b\ufeffc\u200bd', 2],
+      ['x'.repeat(101), 1],
+    ]) {
+      assert.equal(countTokens(text), expected, text);
+    }
+  });
+
+  test('regression: the ProjectGraphView chunk that reached 523 tokens is now split', () => {
+    // 521 tokens plus [CLS] and [SEP]. The old estimate for this text was 439.
+    const text = readFileSync(path.join(import.meta.dirname, 'fixtures/dense-chunk.txt'), 'utf8')
+      .replaceAll('\r\n', '\n');
+    assert.equal(countTokens(text), 521);
+
+    const body = text.split('\n').slice(1).join('\n');
+    const chunks = assertSound(makeFile('views/ProjectGraphView.jsx', `function ProjectGraphView() {\n${body}\n}\n`));
+    assert.ok(chunks.length >= 2);
   });
 });
 

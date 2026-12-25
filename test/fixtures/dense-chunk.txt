@@ -1,0 +1,46 @@
+views/ProjectGraphView.jsx | function ProjectGraphView | project graph view
+    // Force simulation relaxation (run 60 iterations synchronously)
+    const iterations = 60;
+    const kRepulsion = 18000;
+    const kSpring = 0.04;
+    const desiredLength = 220;
+
+    for (let iter = 0; iter < iterations; iter++) {
+      const forces = {};
+      files.forEach((f) => {
+        forces[f.name] = { fx: 0, fy: 0 };
+      });
+
+      // Repulsion between all node pairs
+      for (let i = 0; i < count; i++) {
+        const nameA = files[i].name;
+        const posA = positions[nameA];
+        for (let j = i + 1; j < count; j++) {
+          const nameB = files[j].name;
+          const posB = positions[nameB];
+          const dx = posB.x - posA.x;
+          const dy = posB.y - posA.y;
+          const distSq = dx * dx + dy * dy + 400; // soft min distance
+          const dist = Math.sqrt(distSq);
+          const force = kRepulsion / distSq;
+
+          const fx = (dx / dist) * force;
+          const fy = (dy / dist) * force;
+
+          forces[nameA].fx -= fx;
+          forces[nameA].fy -= fy;
+          forces[nameB].fx += fx;
+          forces[nameB].fy += fy;
+        }
+      }
+
+      // Spring attraction along edges
+      edges.forEach((edge) => {
+        const posSource = positions[edge.source];
+        const posTarget = positions[edge.target];
+        if (posSource && posTarget) {
+          const dx = posTarget.x - posSource.x;
+          const dy = posTarget.y - posSource.y;
+          const dist = Math.sqrt(dx * dx + dy * dy) || 1;
+          const delta = dist - desiredLength;
+          const force = delta * kSpring;

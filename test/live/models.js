@@ -9,6 +9,7 @@ import assert from 'node:assert/strict';
 import { readdirSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { chunkFile } from '../../src/utils/codeChunker.js';
+import { countTokens } from '../../src/utils/wordPiece.js';
 import { EMBEDDING_MODEL_ID } from '../../src/utils/vectorIndex.js';
 import { generateGeminiAnswer, getGeminiConfig } from '../../server/geminiClient.js';
 import { createLocalModels } from '../../server/retrieval/models.js';
@@ -28,7 +29,7 @@ test('embeddings are 384-dimensional and place related text closer', async () =>
   assert.ok(dot(query, related) > dot(query, unrelated));
 });
 
-test('no chunk of Forge exceeds 512 tokens with the real tokenizer', async () => {
+test('chunk token counts match the real tokenizer and stay within 512', async () => {
   const { AutoTokenizer } = await import('@huggingface/transformers');
   const tokenizer = await AutoTokenizer.from_pretrained(EMBEDDING_MODEL_ID);
   let largest = 0;
@@ -36,7 +37,10 @@ test('no chunk of Forge exceeds 512 tokens with the real tokenizer', async () =>
     if (!/\.jsx?$/.test(name)) continue;
     const file = makeFile(name, readFileSync(path.join(ROOT, 'src', name), 'utf8'));
     for (const chunk of chunkFile(file)) {
-      largest = Math.max(largest, tokenizer.encode(chunk.searchText).length);
+      const actual = tokenizer.encode(chunk.searchText).length;
+      largest = Math.max(largest, actual);
+      // Text that spells out a special token, like "[SEP]", is counted slightly high: safe
+      assert.ok(countTokens(chunk.searchText) + 2 >= actual, `${chunk.chunkId} is under-counted`);
     }
   }
   console.log(`Largest chunk: ${largest} tokens`);

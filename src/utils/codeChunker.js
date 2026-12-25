@@ -1,4 +1,5 @@
 import { getFileExtension, getFileNameFromPath, getFilePath } from '../constants/fileTypes.js';
+import { countTokens } from './wordPiece.js';
 
 /**
  * Retrieval chunker.
@@ -11,7 +12,7 @@ import { getFileExtension, getFileNameFromPath, getFilePath } from '../constants
 
 /** all-MiniLM-L6-v2 and the MiniLM cross-encoder both stop reading at 512 tokens. */
 export const MODEL_TOKEN_LIMIT = 512;
-/** Leaves room for the question when a chunk is scored as a (question, chunk) pair. */
+/** Leaves 61 tokens for the question when a chunk is scored as a (question, chunk) pair. */
 export const DEFAULT_MAX_TOKENS = 448;
 export const DEFAULT_OVERLAP_LINES = 6;
 
@@ -34,26 +35,6 @@ export function splitIdentifierWords(text = '') {
     .replace(/\s+/g, ' ')
     .trim()
     .toLowerCase();
-}
-
-/**
- * Upper-bound estimate of the WordPiece token count, without shipping a tokenizer to the
- * browser. Calibrated against the real BERT vocabulary on 2,520 forty-line windows of code
- * and docs: the true count never exceeded 97.5% of this estimate.
- *
- * @param {string} text
- * @returns {number}
- */
-export function estimateTokens(text = '') {
-  let count = 0;
-  for (const word of text.match(/[\p{L}\p{N}]+|[^\s\p{L}\p{N}]/gu) || []) {
-    if (/^[a-z]+$/i.test(word)) {
-      count += word.length <= 6 ? 1 : Math.ceil(word.length / 5);
-    } else {
-      count += Math.ceil(word.length / 2);
-    }
-  }
-  return count;
 }
 
 function buildHeader({ filePath, symbolName, symbolType }) {
@@ -263,6 +244,7 @@ export function chunkFile(file, options = {}) {
     return [];
   }
 
+  // The model adds [CLS] and [SEP] around the text
   const maxTokens = Math.min(options.maxTokens || DEFAULT_MAX_TOKENS, MODEL_TOKEN_LIMIT - 2);
   const overlapLines = options.overlapLines ?? DEFAULT_OVERLAP_LINES;
 
@@ -271,7 +253,7 @@ export function chunkFile(file, options = {}) {
   const fileId = file.id || filePath || fileName;
   const extension = (file.extension || getFileExtension(filePath)).toLowerCase();
   const lines = file.content.split('\n');
-  const lineTokens = lines.map(estimateTokens);
+  const lineTokens = lines.map(countTokens);
   const isBlank = (ln) => !lines[ln - 1].trim();
 
   const root = { name: null, type: 'block', start: 1, end: lines.length, children: [] };
@@ -293,7 +275,7 @@ export function chunkFile(file, options = {}) {
 
   const budgetFor = (symbol) =>
     maxTokens -
-    estimateTokens(buildHeader({ filePath, symbolName: symbol.name, symbolType: symbol.type }));
+    countTokens(buildHeader({ filePath, symbolName: symbol.name, symbolType: symbol.type }));
   const spanTokens = (start, end) => {
     let total = 0;
     for (let ln = start; ln <= end; ln++) total += lineTokens[ln - 1];
@@ -366,7 +348,7 @@ export function chunkFile(file, options = {}) {
     let start = 0;
     while (start < text.length) {
       let end = text.length;
-      while (estimateTokens(text.slice(start, end)) > budget) {
+      while (countTokens(text.slice(start, end)) > budget) {
         end = start + Math.max(1, Math.floor((end - start) / 2));
         if (end - start === 1) break;
       }
