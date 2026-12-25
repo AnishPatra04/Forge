@@ -1,8 +1,12 @@
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { goldenSet, loadCorpus, ROOT } from '../eval/corpus.js';
-import { buildJudgeRequest, parseVerdict } from '../eval/judge.js';
+import { hashFiles, openStore, pipelineFiles } from '../eval/store.js';
+import { buildJudgeRequest, JUDGE_MODEL, parseVerdict } from '../eval/judge.js';
 import {
   calibrateThreshold,
   checkCitations,
@@ -92,4 +96,54 @@ test('the judge is not told which setup it grades, and bad replies are rejected'
   const request = JSON.stringify(buildJudgeRequest({ question: 'q', reference: null, context: [], answer: 'a' }));
   assert.doesNotMatch(request, /vector-only|current-hybrid|upgraded/i);
   assert.throws(() => parseVerdict('{"claims": 3}'));
+});
+
+describe('resuming', () => {
+  const withDir = async (run) => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), 'forge-eval-'));
+    try {
+      await run(dir);
+    } finally {
+      rmSync(dir, { recursive: true });
+    }
+  };
+
+  test('finished items are never computed again, even after a crash', () =>
+    withDir(async (dir) => {
+      let calls = 0;
+      const work = async () => ({ n: ++calls });
+      const first = openStore(dir, 'verdicts');
+      await first('a', work);
+      await assert.rejects(first('b', async () => { throw new Error('quota'); }));
+      writeFileSync(path.join(dir, 'verdicts.json.tmp'), '{"half'); // killed while saving
+
+      const second = openStore(dir, 'verdicts');
+      assert.deepEqual(await second('a', work), { n: 1 });
+      assert.deepEqual(await second('b', work), { n: 2 });
+      assert.deepEqual(JSON.parse(readFileSync(path.join(dir, 'verdicts.json'), 'utf8')), { a: { n: 1 }, b: { n: 2 } });
+    }));
+
+  test('--fresh keeps the earlier results as a backup', () =>
+    withDir(async (dir) => {
+      await openStore(dir, 'answers')('a', async () => 1);
+      await openStore(dir, 'answers', { fresh: true })('a', async () => 2);
+      assert.equal(readdirSync(dir).filter((f) => f.endsWith('.bak')).length, 1);
+    }));
+
+  test('only code that shapes answers can invalidate them', () => {
+    const files = pipelineFiles();
+    for (const needed of ['eval/setups.js', 'server/answer.js', 'server/ragPrompt.js', 'server/untrusted.js',
+      'server/retrieval/workspaceIndex.js', 'src/utils/codeChunker.js', 'src/utils/wordPiece.js', 'src/utils/reranker.js']) {
+      assert.ok(files.includes(needed), needed);
+    }
+    for (const unrelated of ['server/index.js', 'server/agent.js', 'server/tools.js', 'server/mcp.js', 'server/requestLog.js', 'eval/judge.js']) {
+      assert.ok(!files.includes(unrelated), unrelated);
+    }
+    assert.equal(hashFiles(files), hashFiles(pipelineFiles()));
+  });
+});
+
+test('answers are never graded by the model that wrote them', async () => {
+  const { DEFAULT_GEMINI_MODEL } = await import('../server/geminiClient.js');
+  assert.notEqual(JUDGE_MODEL, DEFAULT_GEMINI_MODEL);
 });

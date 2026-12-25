@@ -1,21 +1,23 @@
 /**
  * npm run eval                  Compare all setups on the held-out questions
  * npm run eval -- --calibrate   Suggest abstention thresholds from the tuning questions
- * npm run eval -- --fresh       Ignore saved answers and verdicts
+ * npm run eval -- --fresh       Start over (saved answers and verdicts are kept as .bak)
  * npm run eval -- --split all   Use tune, test or all questions
  * npm run eval -- --only upgraded   Run one setup
  *
  * Answers and verdicts are saved as they arrive, so an interrupted run resumes for free.
  * If the judge's daily quota runs out, graded rows show as pending: run it again later.
- * A change to the pipeline, the questions or the model starts a new set of answers.
+ * Only a change to the retrieval or prompt code, the questions or the model starts a new
+ * set of answers. The Gemini client is not part of that: use --fresh after changing its
+ * sampling defaults.
  */
 import 'dotenv/config';
-import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { readdirSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
 import { DEFAULT_MIN_RERANK_SCORE } from '../server/answer.js';
-import { generateGeminiAnswer, getGeminiConfig } from '../server/geminiClient.js';
+import { GeminiApiError, generateGeminiAnswer, getGeminiConfig } from '../server/geminiClient.js';
+import { estimateCostUsd } from '../server/pricing.js';
 import { createEmbeddingCache } from '../server/retrieval/embeddingCache.js';
 import { createLocalModels } from '../server/retrieval/models.js';
 import { goldenSet, loadCorpus, ROOT } from './corpus.js';
@@ -29,12 +31,8 @@ import {
   reciprocalRank,
 } from './metrics.js';
 import { createSetups } from './setups.js';
+import { hashFiles, openStore, pipelineFiles } from './store.js';
 
-/** USD per million tokens, standard paid tier, checked 2026-12-25. Thinking bills as output. */
-const PRICES = {
-  'gemini-3.5-flash-lite': { input: 0.3, output: 2.5 },
-  'gemini-4-hydrogen': { input: 1.5, output: 7.5 },
-};
 const SETUP_LABELS = {
   'vector-only': 'Vector-only',
   'current-hybrid': 'Current hybrid',
@@ -52,43 +50,6 @@ const { values: options } = parseArgs({
 
 const DATA_DIR = path.join(ROOT, '.forge');
 const EVAL_DIR = path.join(DATA_DIR, 'eval');
-
-function costOf(model, usage) {
-  if (!usage) return 0;
-  const price = PRICES[model];
-  if (!price) return null;
-  const output = (usage.outputTokens || 0) + (usage.thoughtsTokens || 0);
-  return ((usage.promptTokens || 0) * price.input + output * price.output) / 1e6;
-}
-
-function hashFiles(...targets) {
-  const hash = createHash('sha256');
-  for (const target of targets) {
-    const full = path.join(ROOT, target);
-    const files = target.endsWith('.js') || target.endsWith('.json')
-      ? [full]
-      : readdirSync(full, { recursive: true, withFileTypes: true })
-          .filter((e) => e.isFile())
-          .map((e) => path.join(e.parentPath, e.name))
-          .sort((a, b) => (a.replaceAll('\\', '/') < b.replaceAll('\\', '/') ? -1 : 1));
-    for (const f of files) hash.update(readFileSync(f, 'utf8').replaceAll('\r\n', '\n'));
-  }
-  return hash.digest('hex').slice(0, 12);
-}
-
-/** A JSON file of finished work, written after every item. */
-function openStore(name) {
-  const file = path.join(EVAL_DIR, `${name}.json`);
-  mkdirSync(EVAL_DIR, { recursive: true });
-  const data = !options.fresh && existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : {};
-  return async (key, compute) => {
-    if (!(key in data)) {
-      data[key] = await compute();
-      writeFileSync(file, JSON.stringify(data));
-    }
-    return data[key];
-  };
-}
 
 /** The eval sends many requests, so it waits out rate limits that a user request would not. */
 async function generatePatiently(request) {
@@ -233,19 +194,26 @@ async function main() {
     if (!setups[options.only]) throw new Error(`--only must be one of: ${Object.keys(setups).join(', ')}`);
     for (const name of Object.keys(setups)) if (name !== options.only) delete setups[name];
   }
+  if (model === JUDGE_MODEL) {
+    throw new Error(`GEMINI_MODEL is the judge (${JUDGE_MODEL}). A model must not grade its own answers.`);
+  }
   if (!isConfigured) throw new Error('Set GEMINI_API_KEY in .env to run the full eval.');
   const questions = goldenSet.questions.filter(
     (q) => options.split === 'all' || q.split === options.split
   );
   if (questions.length === 0) throw new Error('--split must be tune, test or all.');
 
+  const planted = readdirSync(path.join(ROOT, 'eval', 'planted'), { recursive: true, withFileTypes: true })
+    .filter((e) => e.isFile())
+    .map((e) => path.relative(ROOT, path.join(e.parentPath, e.name)).replaceAll('\\', '/'))
+    .sort();
   const fingerprint = [
-    hashFiles('eval/golden_set.json', 'eval/planted', 'eval/setups.js', 'server', 'src/utils'),
+    hashFiles([...pipelineFiles(), 'eval/golden_set.json', ...planted]),
     model,
     minRerankScore,
   ].join('_');
-  const answers = openStore(`answers-${fingerprint}`);
-  const verdicts = openStore(`verdicts-${fingerprint}-${hashFiles('eval/judge.js')}`);
+  const answers = openStore(EVAL_DIR, `answers-${fingerprint}`, options);
+  const verdicts = openStore(EVAL_DIR, `verdicts-${fingerprint}-${hashFiles(['eval/judge.js'])}`, options);
   const fileLines = new Map(corpus.map((f) => [f.path, f.content.split('\n')]));
 
   const results = Object.fromEntries(Object.keys(setups).map((name) => [name, []]));
@@ -258,12 +226,13 @@ async function main() {
     try {
       // Saved verdicts still load after the quota runs out
       return await verdicts(key, () => {
-        if (judgeOut) throw Object.assign(new Error('skipped'), { code: 'DAILY_QUOTA_EXHAUSTED' });
+        if (judgeOut) throw Object.assign(new Error('skipped'), { code: 'SKIPPED' });
         return judge(question, answer);
       });
     } catch (err) {
-      if (err.code !== 'DAILY_QUOTA_EXHAUSTED') throw err;
-      if (!judgeOut) console.error(err.message);
+      // Quota used up or the judge is overloaded: keep what is graded and stop asking
+      if (!(err instanceof GeminiApiError) && err.code !== 'SKIPPED') throw err;
+      if (!judgeOut) console.error(`Judge unavailable: ${err.message}`);
       judgeOut = true;
       return null;
     }
@@ -284,7 +253,7 @@ async function main() {
     );
     for (const [j, { name, answer }] of answered.entries()) {
       const verdict = judged[j];
-      judgeCost += costOf(verdict?.model, verdict?.usage) || 0;
+      judgeCost += estimateCostUsd(verdict?.model, verdict?.usage) || 0;
       results[name].push({
         ...answer,
         question,
@@ -294,7 +263,7 @@ async function main() {
         rr: reciprocalRank(answer.ranking, question.evidence),
         inPrompt: recallAt(answer.context, question.evidence, Infinity),
         citations: checkCitations(answer.answer, answer.context, fileLines),
-        cost: costOf(answer.model, answer.usage),
+        cost: estimateCostUsd(answer.model, answer.usage),
       });
     }
     console.error(`[${i + 1}/${questions.length}] ${question.id}`);
@@ -335,8 +304,9 @@ async function main() {
   console.error(`Judging cost about $${judgeCost.toFixed(2)} at list prices.`);
   const total = names.flatMap((n) => results[n]);
   const missing = total.filter((r) => !r.verdict).length;
+  console.error(`Graded ${total.length - missing} of ${total.length} answers.`);
   if (missing > 0) {
-    console.error(`${missing} of ${total.length} answers still need grading. Run this again when the judge quota resets.`);
+    console.error(`${missing} of ${total.length} answers still need grading. Run \`npm run eval\` again after the judge quota resets.`);
     process.exitCode = 2;
     return;
   }
