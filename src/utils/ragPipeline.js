@@ -194,6 +194,7 @@ export async function retrieveRagContext({
     return {
       sources: [],
       contextChunks: [],
+      rankedHits: [],
       retrievalMode: 'empty',
       semanticUsed: false,
       reranked: false,
@@ -277,6 +278,7 @@ export async function retrieveRagContext({
   return {
     sources,
     contextChunks,
+    rankedHits: hits, // every candidate in final order, for evals
     retrievalMode: semanticUsed ? mode : 'lexical_fallback',
     semanticUsed,
     reranked,

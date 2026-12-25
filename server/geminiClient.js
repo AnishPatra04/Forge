@@ -160,6 +160,7 @@ function parseGenerateResponse(data, requestedModel) {
  * @param {number} [params.maxOutputTokens]
  * @param {string} [params.responseMimeType]
  * @param {AbortSignal} [params.signal] - Aborts when the caller goes away
+ * @param {string} [params.model] - Overrides GEMINI_MODEL, e.g. for the eval judge
  * @param {object} [deps] - Test seams
  */
 export async function generateGeminiAnswer(
@@ -170,10 +171,13 @@ export async function generateGeminiAnswer(
     maxOutputTokens = 2048,
     responseMimeType = undefined,
     signal = undefined,
+    model: modelOverride = undefined,
   },
   { fetchImpl = globalThis.fetch, random = Math.random, timeoutMs: timeoutOverride } = {}
 ) {
-  const { apiKey, isConfigured, model, timeoutMs: configuredTimeout } = getGeminiConfig();
+  const { apiKey, isConfigured, model: configuredModel, timeoutMs: configuredTimeout } =
+    getGeminiConfig();
+  const model = modelOverride || configuredModel;
   const timeoutMs = timeoutOverride ?? configuredTimeout;
 
   if (!isConfigured) {

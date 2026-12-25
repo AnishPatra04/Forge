@@ -7,9 +7,11 @@ import {
 
 /**
  * Lowest cross-encoder logit (roughly -11 to +11) the best source may have before Forge
- * declines to answer. PROVISIONAL: not yet calibrated. Phase 3 sets it on the tuning split.
+ * declines without calling the LLM. Set with `npm run eval -- --calibrate` as the highest
+ * value that blocked no answerable tuning question. It is deliberately lenient: the model
+ * is a second gate and can still decline.
  */
-export const DEFAULT_MIN_RERANK_SCORE = -6;
+export const DEFAULT_MIN_RERANK_SCORE = -4.1;
 const RERANKER_WAIT_MS = 10_000;
 const MAX_ANSWER_TOKENS = 4096;
 
@@ -28,6 +30,28 @@ function withTimeout(promise, ms, message) {
   return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
 }
 
+/** The assistant's retrieval settings, in one place so evals measure what users get. */
+export function retrieveForAnswer(
+  { workspace, question, conversationHistory = [], filters = null },
+  { models, minRerankScore = DEFAULT_MIN_RERANK_SCORE }
+) {
+  return retrieveRagContext({
+    question,
+    files: workspace.files,
+    chunks: workspace.chunks,
+    bm25Index: workspace.bm25Index,
+    vectorIndex: workspace.vectorIndex,
+    conversationHistory,
+    filters,
+    maxChunks: 5,
+    prefixFallback: false,
+    minRerankScore,
+    // While the model is still downloading, answer without it rather than hang
+    reranker: (query, texts) =>
+      withTimeout(models.rerank(query, texts), RERANKER_WAIT_MS, 'The reranker is not ready yet.'),
+  });
+}
+
 /**
  * Answers one question about an indexed workspace: retrieve, rerank, abstain or generate,
  * then validate citations. No HTTP here, so the eval harness can call it directly.
@@ -44,21 +68,10 @@ export async function answerQuestion(
   { models, generate, minRerankScore = DEFAULT_MIN_RERANK_SCORE }
 ) {
   const startedAt = performance.now();
-  const rag = await retrieveRagContext({
-    question,
-    files: workspace.files,
-    chunks: workspace.chunks,
-    bm25Index: workspace.bm25Index,
-    vectorIndex: workspace.vectorIndex,
-    conversationHistory,
-    filters,
-    maxChunks: 5,
-    prefixFallback: false,
-    minRerankScore,
-    // While the model is still downloading, answer without it rather than hang
-    reranker: (query, texts) =>
-      withTimeout(models.rerank(query, texts), RERANKER_WAIT_MS, 'The reranker is not ready yet.'),
-  });
+  const rag = await retrieveForAnswer(
+    { workspace, question, conversationHistory, filters },
+    { models, minRerankScore }
+  );
 
   const result = {
     abstained: false,
