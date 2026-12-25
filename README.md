@@ -27,7 +27,7 @@ flowchart LR
         UI --- IDB
     end
 
-    subgraph Server["Express server (127.0.0.1)"]
+    subgraph Server["Server code (Express on 127.0.0.1; the MCP server runs separately)"]
         IDX[Workspace index<br/>in memory]
         ANS[Assistant<br/>answer.js]
         AGT[Agent loop<br/>agent.js]
