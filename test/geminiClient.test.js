@@ -68,6 +68,13 @@ describe('retries', () => {
     }
   });
 
+  test('an exhausted daily quota is reported at once, not retried', async () => {
+    const violations = [{ quotaId: 'GenerateRequestsPerDayPerProjectPerModel-FreeTier', quotaValue: '20' }];
+    const fetchImpl = script(() => fail(429, 'quota', { error: { details: [{ violations }] } }));
+    await assert.rejects(call(fetchImpl), { code: 'DAILY_QUOTA_EXHAUSTED', retryable: false });
+    assert.equal(fetchImpl.calls, 1);
+  });
+
   test('waits at least as long as Retry-After asks', async () => {
     const startedAt = Date.now();
     await call(script(() => fail(429, 'q', { headers: { 'retry-after': '0.2' } }), () => ok()));

@@ -58,6 +58,11 @@ function requestedDelayMs(response, data) {
   return Number.isFinite(seconds) ? seconds * 1000 : 0;
 }
 
+function isDailyQuota(data) {
+  const violations = (data?.error?.details || []).flatMap((d) => d?.violations || []);
+  return violations.some((v) => /PerDay/i.test(v?.quotaId || ''));
+}
+
 function toApiError(response, data, model) {
   const apiMessage = data?.error?.message || `Gemini API returned HTTP ${response.status}.`;
   const { status } = response;
@@ -67,6 +72,13 @@ function toApiError(response, data, model) {
       status: 502,
       code: 'INVALID_API_KEY',
     });
+  }
+  if (status === 429 && isDailyQuota(data)) {
+    // Waiting seconds will not help, so do not retry or suggest retrying
+    return new GeminiApiError(
+      `Daily Gemini quota used up for "${model}". It resets once a day; enabling billing raises the limit.`,
+      { status: 429, code: 'DAILY_QUOTA_EXHAUSTED' }
+    );
   }
   if (status === 429) {
     return new GeminiApiError(`Gemini API rate limit or quota exceeded: ${apiMessage}`, {
@@ -224,7 +236,7 @@ export async function generateGeminiAnswer(
         if (response.ok) return { ...parseGenerateResponse(data, model), attempts: attempt + 1 };
 
         error = toApiError(response, data, model);
-        if (!RETRYABLE_STATUSES.has(response.status)) throw error;
+        if (!error.retryable || !RETRYABLE_STATUSES.has(response.status)) throw error;
         minDelay = requestedDelayMs(response, data);
       } catch (err) {
         if (err instanceof GeminiApiError || combined.aborted) throw err;

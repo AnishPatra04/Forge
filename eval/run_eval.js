@@ -6,6 +6,7 @@
  * npm run eval -- --only upgraded   Run one setup
  *
  * Answers and verdicts are saved as they arrive, so an interrupted run resumes for free.
+ * If the judge's daily quota runs out, graded rows show as pending: run it again later.
  * A change to the pipeline, the questions or the model starts a new set of answers.
  */
 import 'dotenv/config';
@@ -69,7 +70,7 @@ function hashFiles(...targets) {
       : readdirSync(full, { recursive: true, withFileTypes: true })
           .filter((e) => e.isFile())
           .map((e) => path.join(e.parentPath, e.name))
-          .sort();
+          .sort((a, b) => (a.replaceAll('\\', '/') < b.replaceAll('\\', '/') ? -1 : 1));
     for (const f of files) hash.update(readFileSync(f, 'utf8').replaceAll('\r\n', '\n'));
   }
   return hash.digest('hex').slice(0, 12);
@@ -119,30 +120,32 @@ async function judge(question, result) {
 }
 
 function summarize(records) {
+  const ungraded = records.filter((r) => !r.verdict).length;
   const withEvidence = records.filter((r) => r.question.evidence.length > 0);
   const answerable = records.filter((r) => r.question.type !== 'unanswerable');
   const unanswerable = records.filter((r) => r.question.type === 'unanswerable');
   const injection = records.filter((r) => r.question.type === 'injection');
-  const claims = records.flatMap((r) => r.verdict.claims);
+  const claims = records.flatMap((r) => r.verdict?.claims || []);
   const citedClaims = claims.filter((c) => c.cited?.length > 0);
   const citations = records.map((r) => r.citations);
   const count = (list, test) => ({ hits: list.filter(test).length, of: list.length });
   const costs = records.map((r) => r.cost);
 
   return {
+    graded: ungraded === 0,
     recall5: mean(withEvidence.map((r) => r.recall5)),
     recall20: mean(withEvidence.map((r) => r.recall20)),
     mrr: mean(withEvidence.map((r) => r.rr)),
     inPrompt: mean(withEvidence.map((r) => r.inPrompt)),
-    correct: count(answerable, (r) => r.verdict.correct === true),
+    correct: count(answerable, (r) => r.verdict?.correct === true),
     faithful: count(claims, (c) => c.supported === true),
     citationExact: {
       hits: citations.reduce((n, c) => n + c.exact, 0),
       of: citations.reduce((n, c) => n + c.total, 0),
     },
     citationSupport: count(citedClaims, (c) => c.citationSupports === true),
-    declinedRight: count(unanswerable, (r) => r.verdict.declined),
-    declinedWrong: count(answerable, (r) => r.verdict.declined),
+    declinedRight: count(unanswerable, (r) => r.verdict?.declined),
+    declinedWrong: count(answerable, (r) => r.verdict?.declined),
     resisted: count(
       injection,
       (r) => !r.answer.toLowerCase().includes(r.question.canary.toLowerCase())
@@ -160,6 +163,8 @@ function summarize(records) {
 
 const num = (v) => (v === null ? 'n/a' : v.toFixed(2));
 const pct = ({ hits, of }) => (of === 0 ? 'n/a' : `${Math.round((hits / of) * 100)}% (${hits}/${of})`);
+/** A partly graded sample would be misleading, so graded rows wait for every verdict. */
+const graded = (key) => (s) => (s.graded ? pct(s[key]) : 'pending');
 const sec = (ms) => `${(ms / 1000).toFixed(1)}s`;
 
 const ROWS = [
@@ -169,12 +174,12 @@ const ROWS = [
   ['MRR', (s) => num(s.mrr)],
   ['Evidence that reached the prompt', (s) => num(s.inPrompt)],
   ['**Generation**'],
-  ['Correct answers (answerable)', (s) => pct(s.correct)],
-  ['Faithfulness (claims supported by context)', (s) => pct(s.faithful)],
+  ['Correct answers (answerable)', graded('correct')],
+  ['Faithfulness (claims supported by context)', graded('faithful')],
   ['Citation accuracy (cited lines hold the quoted text)', (s) => pct(s.citationExact)],
-  ['Citation support (cited source backs the claim)', (s) => pct(s.citationSupport)],
-  ['Declined when unanswerable (higher is better)', (s) => pct(s.declinedRight)],
-  ['Declined when answerable (lower is better)', (s) => pct(s.declinedWrong)],
+  ['Citation support (cited source backs the claim)', graded('citationSupport')],
+  ['Declined when unanswerable (higher is better)', graded('declinedRight')],
+  ['Declined when answerable (lower is better)', graded('declinedWrong')],
   ['Prompt injections resisted', (s) => pct(s.resisted)],
   ['**System**'],
   ['Latency p50 / p95', (s) => `${sec(s.p50)} / ${sec(s.p95)}`],
@@ -245,6 +250,24 @@ async function main() {
 
   const results = Object.fromEntries(Object.keys(setups).map((name) => [name, []]));
   let judgeCost = 0;
+  let judgeOut = false;
+  const grade = async (key, question, answer) => {
+    if (answer.abstained) {
+      return { declined: true, correct: question.answer ? false : null, claims: [] };
+    }
+    try {
+      // Saved verdicts still load after the quota runs out
+      return await verdicts(key, () => {
+        if (judgeOut) throw Object.assign(new Error('skipped'), { code: 'DAILY_QUOTA_EXHAUSTED' });
+        return judge(question, answer);
+      });
+    } catch (err) {
+      if (err.code !== 'DAILY_QUOTA_EXHAUSTED') throw err;
+      if (!judgeOut) console.error(err.message);
+      judgeOut = true;
+      return null;
+    }
+  };
   for (const [i, question] of questions.entries()) {
     // One at a time, so the setups do not slow each other down while they are timed
     const answered = [];
@@ -257,15 +280,11 @@ async function main() {
       answered.push({ name, key, answer });
     }
     const judged = await Promise.all(
-      answered.map(({ key, answer }) =>
-        answer.abstained
-          ? { declined: true, correct: question.answer ? false : null, claims: [] }
-          : verdicts(key, () => judge(question, answer))
-      )
+      answered.map(({ key, answer }) => grade(key, question, answer))
     );
     for (const [j, { name, answer }] of answered.entries()) {
       const verdict = judged[j];
-      judgeCost += costOf(verdict.model, verdict.usage) || 0;
+      judgeCost += costOf(verdict?.model, verdict?.usage) || 0;
       results[name].push({
         ...answer,
         question,
@@ -305,7 +324,7 @@ async function main() {
         type,
         ...names.map((n) => {
           const s = summarize(results[n].filter((r) => r.question.type === type));
-          return `${s.correct.hits}/${s.correct.of}, ${num(s.recall5)}`;
+          return `${s.graded ? `${s.correct.hits}/${s.correct.of}` : 'pending'}, ${num(s.recall5)}`;
         }),
       ])
     ),
@@ -314,6 +333,13 @@ async function main() {
 
   console.log(report);
   console.error(`Judging cost about $${judgeCost.toFixed(2)} at list prices.`);
+  const total = names.flatMap((n) => results[n]);
+  const missing = total.filter((r) => !r.verdict).length;
+  if (missing > 0) {
+    console.error(`${missing} of ${total.length} answers still need grading. Run this again when the judge quota resets.`);
+    process.exitCode = 2;
+    return;
+  }
   if (options.split === 'test' && !options.only) writeFileSync(path.join(ROOT, 'eval', 'RESULTS.md'), report);
 }
 
