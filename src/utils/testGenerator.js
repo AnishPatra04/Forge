@@ -2,7 +2,8 @@ import { parse } from '@babel/parser';
 import { getFileExtension, getFileNameFromPath, getFilePath } from '../constants/fileTypes.js';
 import { analyzeCodebaseArchitecture } from './architectureAnalyzer.js';
 import { extractAstMetadata, isAstSupported, resolveFileDependencies } from './astParser.js';
-import { chunkFile, splitIdentifierWords } from './codeChunker.js';
+import { splitIdentifierWords } from './codeChunker.js';
+import { extractSymbolChunks } from './symbolChunks.js';
 
 export const TESTABLE_EXTENSIONS = new Set(['.js', '.jsx', '.ts', '.tsx', '.py', '.java']);
 
@@ -2163,7 +2164,7 @@ export function generateTestSuitePlan(files = [], architectureModel = null, opti
 
     const moduleMeta = moduleByFileId.get(file.id) || null;
     const archFileInfo = archFileById.get(file.id) || null;
-    const chunks = chunkFile(file);
+    const chunks = extractSymbolChunks(file);
 
     // Track class line ranges across JS/TS (AST), Python (indentation), and Java (brace depth)
     const fileLines = typeof file.content === 'string' ? file.content.split('\n') : [];

@@ -1,10 +1,11 @@
 import { getFilePath } from '../constants/fileTypes.js';
 
 const DB_NAME = 'forge_workspace_db';
-const DB_VERSION = 2;
+const DB_VERSION = 3;
 const META_STORE = 'workspace_meta';
 const FILES_STORE = 'workspace_files';
-const EMBEDDINGS_STORE = 'workspace_embeddings';
+const EMBEDDINGS_STORE = 'embedding_cache';
+const LEGACY_EMBEDDINGS_STORE = 'workspace_embeddings'; // v2: keyed by line position
 const META_KEY = 'current';
 
 let cachedDbPromise = null;
@@ -58,9 +59,11 @@ function openDatabase() {
           const filesStore = db.createObjectStore(FILES_STORE, { keyPath: 'id' });
           filesStore.createIndex('by_path', 'path', { unique: false });
         }
+        if (db.objectStoreNames.contains(LEGACY_EMBEDDINGS_STORE)) {
+          db.deleteObjectStore(LEGACY_EMBEDDINGS_STORE);
+        }
         if (!db.objectStoreNames.contains(EMBEDDINGS_STORE)) {
-          const embeddingsStore = db.createObjectStore(EMBEDDINGS_STORE, { keyPath: 'chunkId' });
-          embeddingsStore.createIndex('by_file', 'fileId', { unique: false });
+          db.createObjectStore(EMBEDDINGS_STORE, { keyPath: 'contentHash' });
         }
       } catch (err) {
         try {
@@ -201,25 +204,6 @@ async function runTransaction(storeNames, mode, executor) {
   });
 }
 
-async function deleteEmbeddingsForFile(embeddingsStore, fileId) {
-  if (!embeddingsStore || !fileId) return;
-  const fileIndex = embeddingsStore.index('by_file');
-  if (typeof fileIndex.getAllKeys === 'function') {
-    const keys = await requestToPromise(fileIndex.getAllKeys(fileId));
-    for (const key of keys || []) {
-      embeddingsStore.delete(key);
-    }
-    return;
-  }
-
-  const records = await requestToPromise(embeddingsStore.getAll());
-  for (const rec of records || []) {
-    if (rec?.fileId === fileId && rec.chunkId) {
-      embeddingsStore.delete(rec.chunkId);
-    }
-  }
-}
-
 export const indexedDbStorage = {
   isAvailable() {
     return Boolean(getIndexedDbFactory());
@@ -245,12 +229,11 @@ export const indexedDbStorage = {
   },
 
   async replaceWorkspace({ files = [], projectName = 'Forge Core', projectSource = { type: 'local' } }) {
-    return runTransaction([META_STORE, FILES_STORE, EMBEDDINGS_STORE], 'readwrite', async (stores) => {
+    // The embedding cache is keyed by content, so unchanged code survives a re-import.
+    // The vector index drops entries the new workspace no longer uses.
+    return runTransaction([META_STORE, FILES_STORE], 'readwrite', async (stores) => {
       const seenPaths = new Set();
       stores[FILES_STORE].clear();
-      if (stores[EMBEDDINGS_STORE]) {
-        stores[EMBEDDINGS_STORE].clear();
-      }
       for (const file of files) {
         const normalizedPath = getFilePath(file);
         if (!normalizedPath || seenPaths.has(normalizedPath)) continue;
@@ -304,11 +287,8 @@ export const indexedDbStorage = {
   async removeFile(fileId, metadataPatch = null) {
     if (!fileId) return;
 
-    return runTransaction([META_STORE, FILES_STORE, EMBEDDINGS_STORE], 'readwrite', async (stores) => {
+    return runTransaction([META_STORE, FILES_STORE], 'readwrite', async (stores) => {
       stores[FILES_STORE].delete(fileId);
-      if (stores[EMBEDDINGS_STORE]) {
-        await deleteEmbeddingsForFile(stores[EMBEDDINGS_STORE], fileId);
-      }
       const existingMeta = await requestToPromise(stores[META_STORE].get(META_KEY));
       if (existingMeta || metadataPatch) {
         stores[META_STORE].put({
@@ -357,37 +337,31 @@ export const indexedDbStorage = {
     return Array.isArray(res) ? res : [];
   },
 
-  async saveEmbeddings(records = [], { replaceFileIds = [] } = {}) {
-    if (records.length === 0 && replaceFileIds.length === 0) return;
+  async saveEmbeddings(records = []) {
+    if (records.length === 0) return;
 
     return runTransaction([EMBEDDINGS_STORE], 'readwrite', async (stores) => {
-      const embeddingsStore = stores[EMBEDDINGS_STORE];
-      if (!embeddingsStore) return;
-
-      for (const fileId of replaceFileIds) {
-        await deleteEmbeddingsForFile(embeddingsStore, fileId);
-      }
-
       for (const rec of records) {
-        if (!rec || !rec.chunkId || !rec.fileId || !rec.vector) continue;
-        embeddingsStore.put({
-          chunkId: rec.chunkId,
-          fileId: rec.fileId,
-          contentHash: rec.contentHash || '',
+        if (!rec?.contentHash || !rec.vector) continue;
+        stores[EMBEDDINGS_STORE].put({
+          contentHash: rec.contentHash,
           modelId: rec.modelId || '',
           dimensions: rec.dimensions || rec.vector.length || 0,
-          vector: Array.isArray(rec.vector) ? rec.vector : Array.from(rec.vector),
-          updatedAt: rec.updatedAt || Date.now(),
+          vector: Array.from(rec.vector),
+          updatedAt: Date.now(),
         });
       }
     });
   },
 
-  async deleteFileEmbeddings(fileId) {
-    if (!fileId) return;
+  /** Deletes every cached embedding whose content hash is not in `contentHashes`. */
+  async retainEmbeddings(contentHashes = []) {
+    const keep = new Set(contentHashes);
     return runTransaction([EMBEDDINGS_STORE], 'readwrite', async (stores) => {
-      if (!stores[EMBEDDINGS_STORE]) return;
-      await deleteEmbeddingsForFile(stores[EMBEDDINGS_STORE], fileId);
+      const keys = await requestToPromise(stores[EMBEDDINGS_STORE].getAllKeys());
+      for (const key of keys) {
+        if (!keep.has(key)) stores[EMBEDDINGS_STORE].delete(key);
+      }
     });
   },
 

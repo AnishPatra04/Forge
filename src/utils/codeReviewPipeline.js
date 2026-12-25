@@ -1,4 +1,4 @@
-import { chunkFile } from './codeChunker.js';
+import { extractSymbolChunks } from './symbolChunks.js';
 import { retrieveRagContext } from './ragPipeline.js';
 import { getFileExtension, getFilePath, isSupportedFile } from '../constants/fileTypes.js';
 
@@ -76,8 +76,8 @@ export function getReviewableSymbols(file) {
       }
     }
   } else {
-    // Reuse existing codeChunker for Python/Java functions & classes
-    const fileChunks = chunkFile(file);
+    // Reuse the shared symbol extractor for Python/Java functions & classes
+    const fileChunks = extractSymbolChunks(file);
     for (const chunk of fileChunks) {
       if (!chunk.symbolName || chunk.symbolType === 'module' || chunk.symbolType === 'block') {
         continue;

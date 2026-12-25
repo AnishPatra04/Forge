@@ -1,7 +1,8 @@
 import { getFileExtension, getFileNameFromPath, getFilePath } from '../constants/fileTypes.js';
 import { analyzeCodebaseArchitecture } from './architectureAnalyzer.js';
 import { extractAstMetadata, isAstSupported, resolveFileDependencies } from './astParser.js';
-import { chunkFile, splitIdentifierWords } from './codeChunker.js';
+import { splitIdentifierWords } from './codeChunker.js';
+import { extractSymbolChunks } from './symbolChunks.js';
 
 export const INTERVIEW_DIFFICULTIES = ['Easy', 'Medium', 'Hard'];
 
@@ -1562,7 +1563,7 @@ export function generateInterviewQuestions(files = [], architectureModel = null,
     const fileInfo = analyzedFileById.get(file.id) || null;
 
     if (['.js', '.jsx', '.ts', '.tsx', '.py', '.java'].includes(ext)) {
-      const chunks = chunkFile(file);
+      const chunks = extractSymbolChunks(file);
       for (const chunk of chunks) {
         if (chunk.symbolType === 'function' || chunk.symbolType === 'class') {
           candidates.push(...synthesizeSymbolQuestions({ file, chunk, moduleMeta, fileInfo }));

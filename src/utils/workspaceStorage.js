@@ -84,22 +84,15 @@ export function createWorkspaceStorage(adapter = indexedDbStorage) {
       return safeExecute(() => (adapter.loadEmbeddings ? adapter.loadEmbeddings() : []), []);
     },
 
-    saveEmbeddings(records = [], options = {}) {
-      if (records.length === 0 && !(options?.replaceFileIds?.length > 0)) {
+    saveEmbeddings(records = []) {
+      if (records.length === 0) {
         return Promise.resolve({ ok: true, unavailable: false, error: null });
       }
-      return enqueueWrite(() =>
-        safeExecute(() => (adapter.saveEmbeddings ? adapter.saveEmbeddings(records, options) : undefined))
-      );
+      return enqueueWrite(() => safeExecute(() => adapter.saveEmbeddings?.(records)));
     },
 
-    deleteFileEmbeddings(fileId) {
-      if (!fileId) {
-        return Promise.resolve({ ok: true, unavailable: false, error: null });
-      }
-      return enqueueWrite(() =>
-        safeExecute(() => (adapter.deleteFileEmbeddings ? adapter.deleteFileEmbeddings(fileId) : undefined))
-      );
+    retainEmbeddings(contentHashes = []) {
+      return enqueueWrite(() => safeExecute(() => adapter.retainEmbeddings?.(contentHashes)));
     },
 
     clearEmbeddings() {

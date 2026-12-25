@@ -5,61 +5,55 @@ export const EMBEDDING_MODEL_ID = 'onnx-community/all-MiniLM-L6-v2-ONNX';
 export const EMBEDDING_DIMENSIONS = 384;
 
 /**
- * Computes a fast, deterministic FNV-1a 32-bit hex hash for chunk content validation.
+ * Deterministic 64-bit content hash (cyrb53-style mixing), as 16 hex characters.
+ * It is the embedding cache key, so 32 bits would risk two chunks sharing a vector.
  *
  * @param {string} text
  * @returns {string}
  */
 export function computeContentHash(text = '') {
   const str = typeof text === 'string' ? text : '';
-  let hash = 0x811c9dc5;
+  let h1 = 0xdeadbeef;
+  let h2 = 0x41c6ce57;
   for (let i = 0; i < str.length; i++) {
-    hash ^= str.charCodeAt(i);
-    hash = Math.imul(hash, 0x01000193);
+    const code = str.charCodeAt(i);
+    h1 = Math.imul(h1 ^ code, 2654435761);
+    h2 = Math.imul(h2 ^ code, 1597334677);
   }
-  return (hash >>> 0).toString(16).padStart(8, '0');
+  h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
+  h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
+  const hex = (n) => (n >>> 0).toString(16).padStart(8, '0');
+  return hex(h2) + hex(h1);
 }
 
 /**
- * Validates that a cached or worker-returned embedding record matches the expected
- * chunk identity, content hash, model ID, and vector dimensions.
+ * Cache key for a chunk's embedding: exactly the text that is embedded, plus the model.
+ * Line numbers and file ids are left out on purpose, so moving a function or re-importing
+ * a repository does not re-embed code that has not changed.
+ *
+ * @param {object} chunk
+ * @param {string} [modelId]
+ * @returns {string}
+ */
+export function getEmbeddingKey(chunk, modelId = EMBEDDING_MODEL_ID) {
+  return computeContentHash(`${modelId}\n${chunk.searchText || chunk.content || ''}`);
+}
+
+/**
+ * Validates a cached or worker-returned embedding record.
  *
  * @param {object} record
- * @param {object|null} [expectedChunk]
  * @param {object} [options]
  * @returns {boolean}
  */
 export function isValidEmbeddingRecord(
   record,
-  expectedChunk = null,
   { modelId = EMBEDDING_MODEL_ID, dimensions = EMBEDDING_DIMENSIONS } = {}
 ) {
-  if (!record || !record.chunkId || !record.fileId) return false;
-  if (!record.modelId || record.modelId !== modelId) return false;
-  if (typeof record.dimensions === 'number' && record.dimensions !== dimensions) return false;
-
+  if (!record?.contentHash || record.modelId !== modelId) return false;
   const vec = record.vector;
-  if (!vec || typeof vec.length !== 'number' || vec.length !== dimensions) {
-    return false;
-  }
-
-  for (let i = 0; i < vec.length; i++) {
-    if (typeof vec[i] !== 'number' || !Number.isFinite(vec[i])) {
-      return false;
-    }
-  }
-
-  if (expectedChunk) {
-    if (record.chunkId !== expectedChunk.chunkId || record.fileId !== expectedChunk.fileId) {
-      return false;
-    }
-    const expectedHash = computeContentHash(expectedChunk.searchText || expectedChunk.content || '');
-    if (record.contentHash !== expectedHash) {
-      return false;
-    }
-  }
-
-  return true;
+  if (!vec || vec.length !== dimensions) return false;
+  return Array.from(vec).every((v) => typeof v === 'number' && Number.isFinite(v));
 }
 
 function defaultWorkerFactory() {
@@ -80,14 +74,14 @@ export function createVectorIndex({
   dimensions = EMBEDDING_DIMENSIONS,
 } = {}) {
   const vectorMap = new Map(); // chunkId -> Float32Array
-  const recordMetaMap = new Map(); // chunkId -> { chunkId, fileId, contentHash, modelId, dimensions }
+  const chunkFileMap = new Map(); // chunkId -> fileId
+  const cache = new Map(); // embedding key (content hash) -> Float32Array
 
   let worker = null;
   let status = 'idle'; // 'idle' | 'loading_model' | 'indexing' | 'ready' | 'unavailable' | 'error'
   let lastError = null;
   let cacheLoaded = false;
   let cacheEpoch = 0;
-  let latestRestoreId = 0;
   let nextRequestId = 0;
   let latestIndexSessionId = 0;
   let activeIndexRequestId = null;
@@ -260,22 +254,11 @@ export function createVectorIndex({
       }
     },
 
-    async restoreFromCache(filesList = []) {
-      const restoreId = ++latestRestoreId;
+    /** Loads persisted embeddings into the in-memory, content-addressed cache. */
+    async restoreFromCache() {
       const epoch = cacheEpoch;
-      const hasFilesList = Array.isArray(filesList) && filesList.length > 0;
-      const startRemoveSeqByFile = new Map();
-      if (hasFilesList) {
-        for (const f of filesList) {
-          const fId = f?.id;
-          if (fId && !startRemoveSeqByFile.has(fId)) {
-            startRemoveSeqByFile.set(fId, fileRemoveSeq.get(fId) || 0);
-          }
-        }
-      }
-
       const res = await storage.loadEmbeddings();
-      if (epoch !== cacheEpoch || restoreId !== latestRestoreId) {
+      if (epoch !== cacheEpoch) {
         return { ok: false, cancelled: true, restoredCount: 0 };
       }
 
@@ -284,39 +267,11 @@ export function createVectorIndex({
         return { ok: false, restoredCount: 0, error: res?.error || null };
       }
 
-      const expectedChunksById = new Map();
-      if (hasFilesList) {
-        for (const chunk of chunkWorkspaceFiles(filesList)) {
-          if ((fileRemoveSeq.get(chunk.fileId) || 0) !== (startRemoveSeqByFile.get(chunk.fileId) || 0)) {
-            continue;
-          }
-          expectedChunksById.set(chunk.chunkId, chunk);
-        }
-      }
-
       let restoredCount = 0;
       for (const rec of res.data) {
-        if (hasFilesList) {
-          const expected = expectedChunksById.get(rec?.chunkId);
-          if (!expected) continue;
-          if (!isValidEmbeddingRecord(rec, expected, { modelId, dimensions })) continue;
-        } else if (!isValidEmbeddingRecord(rec, null, { modelId, dimensions })) {
-          continue;
-        }
-
-        vectorMap.set(rec.chunkId, new Float32Array(rec.vector));
-        recordMetaMap.set(rec.chunkId, {
-          chunkId: rec.chunkId,
-          fileId: rec.fileId,
-          contentHash: rec.contentHash,
-          modelId: rec.modelId,
-          dimensions,
-        });
+        if (!isValidEmbeddingRecord(rec, { modelId, dimensions })) continue;
+        cache.set(rec.contentHash, new Float32Array(rec.vector));
         restoredCount++;
-      }
-
-      if (restoredCount > 0 && status === 'idle') {
-        status = 'ready';
       }
       return { ok: true, restoredCount };
     },
@@ -328,77 +283,67 @@ export function createVectorIndex({
       const chunks = providedChunks || chunkWorkspaceFiles(filesList);
       if (chunks.length === 0) {
         vectorMap.clear();
-        recordMetaMap.clear();
+        chunkFileMap.clear();
         status = 'idle';
         return { ok: true, indexedCount: 0, cachedCount: 0 };
       }
 
       const startRemoveSeqByFile = new Map();
       for (const chunk of chunks) {
-        if (!startRemoveSeqByFile.has(chunk.fileId)) {
-          startRemoveSeqByFile.set(chunk.fileId, fileRemoveSeq.get(chunk.fileId) || 0);
-        }
+        startRemoveSeqByFile.set(chunk.fileId, fileRemoveSeq.get(chunk.fileId) || 0);
       }
       const isFileRemovedSinceStart = (fileId) =>
-        (fileRemoveSeq.get(fileId) || 0) !== (startRemoveSeqByFile.get(fileId) || 0);
+        (fileRemoveSeq.get(fileId) || 0) !== startRemoveSeqByFile.get(fileId);
 
       if (!cacheLoaded) {
-        const restoreRes = await this.restoreFromCache(filesList);
+        const restoreRes = await this.restoreFromCache();
         if (sessionId !== latestIndexSessionId || restoreRes?.cancelled) {
           return { ok: false, cancelled: true, indexedCount: 0, cachedCount: 0 };
         }
       }
 
-      const activeChunks = chunks.filter((c) => !isFileRemovedSinceStart(c.fileId));
+      const keyed = chunks.map((chunk) => ({ chunk, key: getEmbeddingKey(chunk, modelId) }));
+      const currentKeys = new Set(keyed.map((k) => k.key));
 
-      // Prune orphaned chunk vectors not present in active chunks
-      const currentChunkIds = new Set(activeChunks.map((c) => c.chunkId));
-      for (const existingId of Array.from(vectorMap.keys())) {
-        if (!currentChunkIds.has(existingId)) {
-          vectorMap.delete(existingId);
-          recordMetaMap.delete(existingId);
+      const assignVectors = () => {
+        vectorMap.clear();
+        chunkFileMap.clear();
+        for (const { chunk, key } of keyed) {
+          const vector = cache.get(key);
+          if (!vector || isFileRemovedSinceStart(chunk.fileId)) continue;
+          vectorMap.set(chunk.chunkId, vector);
+          chunkFileMap.set(chunk.chunkId, chunk.fileId);
         }
-      }
+      };
 
-      if (activeChunks.length === 0) {
-        status = vectorMap.size > 0 ? 'ready' : 'idle';
-        return { ok: true, indexedCount: 0, cachedCount: 0 };
-      }
-
-      const toEmbed = [];
-      const changedFileIds = new Set();
+      // Identical text is embedded once, however many chunks share it
+      const toEmbed = new Map();
       let cachedCount = 0;
-
-      for (const chunk of activeChunks) {
-        const text = chunk.searchText || chunk.content || '';
-        const contentHash = computeContentHash(text);
-        const existingMeta = recordMetaMap.get(chunk.chunkId);
-        const existingVec = vectorMap.get(chunk.chunkId);
-
-        if (
-          existingMeta &&
-          existingVec &&
-          isValidEmbeddingRecord(
-            { ...existingMeta, vector: existingVec },
-            chunk,
-            { modelId, dimensions }
-          )
-        ) {
-          cachedCount++;
-        } else {
-          changedFileIds.add(chunk.fileId);
-          toEmbed.push({
-            chunkId: chunk.chunkId,
+      for (const { chunk, key } of keyed) {
+        if (cache.has(key)) cachedCount++;
+        else if (!toEmbed.has(key)) {
+          toEmbed.set(key, {
+            chunkId: key,
             fileId: chunk.fileId,
-            contentHash,
-            text,
+            contentHash: key,
+            text: chunk.searchText || chunk.content || '',
           });
         }
       }
+      assignVectors();
 
-      if (toEmbed.length === 0) {
+      const dropStaleCache = async () => {
+        let dropped = false;
+        for (const key of Array.from(cache.keys())) {
+          if (!currentKeys.has(key)) dropped = cache.delete(key) || dropped;
+        }
+        if (dropped) await storage.retainEmbeddings(Array.from(currentKeys));
+      };
+
+      if (toEmbed.size === 0) {
         status = vectorMap.size > 0 ? 'ready' : 'idle';
         lastError = null;
+        await dropStaleCache();
         return { ok: true, indexedCount: 0, cachedCount };
       }
 
@@ -407,7 +352,7 @@ export function createVectorIndex({
       let pendingReqId = null;
       const { requestId, promise } = postWorkerRequest(
         'INDEX_CHUNKS',
-        { chunks: toEmbed },
+        { chunks: Array.from(toEmbed.values()) },
         {
           onStart: (id) => {
             pendingReqId = id;
@@ -426,92 +371,47 @@ export function createVectorIndex({
       }
 
       const workerResult = await promise;
+      if (activeIndexRequestId === requestId) activeIndexRequestId = null;
 
       if (workerResult.cancelled || sessionId !== latestIndexSessionId) {
-        if (activeIndexRequestId === requestId) {
-          activeIndexRequestId = null;
-        }
         return { ok: false, cancelled: true, indexedCount: 0, cachedCount };
-      }
-
-      if (activeIndexRequestId === requestId) {
-        activeIndexRequestId = null;
       }
 
       if (!workerResult.ok) {
         status = workerResult.unavailable ? 'unavailable' : 'error';
         lastError = workerResult.error || 'Failed to generate embeddings.';
-        return { ok: false, unavailable: Boolean(workerResult.unavailable), error: lastError, indexedCount: 0, cachedCount };
-      }
-
-      const validNewRecords = [];
-      for (const item of workerResult.embeddings || []) {
-        if (!item || isFileRemovedSinceStart(item.fileId)) continue;
-        const record = {
-          chunkId: item.chunkId,
-          fileId: item.fileId,
-          contentHash: item.contentHash,
-          modelId,
-          dimensions,
-          vector: Array.isArray(item.vector) ? item.vector : Array.from(item.vector || []),
+        return {
+          ok: false,
+          unavailable: Boolean(workerResult.unavailable),
+          error: lastError,
+          indexedCount: 0,
+          cachedCount,
         };
-        if (!isValidEmbeddingRecord(record, null, { modelId, dimensions })) continue;
+      }
 
-        vectorMap.set(record.chunkId, new Float32Array(record.vector));
-        recordMetaMap.set(record.chunkId, {
-          chunkId: record.chunkId,
-          fileId: record.fileId,
-          contentHash: record.contentHash,
+      const newRecords = [];
+      for (const item of workerResult.embeddings || []) {
+        const record = {
+          contentHash: item?.contentHash,
           modelId,
           dimensions,
-        });
-        validNewRecords.push(record);
+          vector: Array.from(item?.vector || []),
+        };
+        if (!isValidEmbeddingRecord(record, { modelId, dimensions })) continue;
+        cache.set(record.contentHash, new Float32Array(record.vector));
+        newRecords.push(record);
       }
+      assignVectors();
 
-      const activeChangedFileIds = Array.from(changedFileIds).filter(
-        (fId) => !isFileRemovedSinceStart(fId)
-      );
-
-      if (validNewRecords.length > 0 && activeChangedFileIds.length > 0) {
-        const activeChangedSet = new Set(activeChangedFileIds);
-        const newChunkIds = new Set(validNewRecords.map((r) => r.chunkId));
-        const recordsToSave = [...validNewRecords];
-
-        // Preserve still-valid cached sibling chunks of modified files before replaceFileIds wipes by_file
-        for (const chunk of activeChunks) {
-          if (
-            isFileRemovedSinceStart(chunk.fileId) ||
-            !activeChangedSet.has(chunk.fileId) ||
-            newChunkIds.has(chunk.chunkId)
-          ) {
-            continue;
-          }
-          const cachedMeta = recordMetaMap.get(chunk.chunkId);
-          const cachedVec = vectorMap.get(chunk.chunkId);
-          if (
-            cachedMeta &&
-            cachedVec &&
-            isValidEmbeddingRecord({ ...cachedMeta, vector: cachedVec }, chunk, { modelId, dimensions })
-          ) {
-            recordsToSave.push({
-              ...cachedMeta,
-              vector: Array.from(cachedVec),
-            });
-          }
-        }
-
-        await storage.saveEmbeddings(recordsToSave, {
-          replaceFileIds: activeChangedFileIds,
-        });
-      }
-
+      if (newRecords.length > 0) await storage.saveEmbeddings(newRecords);
       if (sessionId !== latestIndexSessionId) {
         return { ok: false, cancelled: true, indexedCount: 0, cachedCount };
       }
+      await dropStaleCache();
 
       status = vectorMap.size > 0 ? 'ready' : 'idle';
       lastError = null;
-      return { ok: true, indexedCount: validNewRecords.length, cachedCount };
+      return { ok: true, indexedCount: newRecords.length, cachedCount };
     },
 
     async embedQuery(query = '') {
@@ -558,9 +458,9 @@ export function createVectorIndex({
     removeFile(fileId) {
       if (!fileId) return;
       fileRemoveSeq.set(fileId, (fileRemoveSeq.get(fileId) || 0) + 1);
-      for (const [chunkId, meta] of Array.from(recordMetaMap.entries())) {
-        if (meta.fileId === fileId) {
-          recordMetaMap.delete(chunkId);
+      for (const [chunkId, ownerId] of Array.from(chunkFileMap.entries())) {
+        if (ownerId === fileId) {
+          chunkFileMap.delete(chunkId);
           vectorMap.delete(chunkId);
         }
       }
@@ -577,11 +477,11 @@ export function createVectorIndex({
         cancelRequest(qId);
       }
       cacheEpoch++;
-      latestRestoreId++;
       fileRemoveSeq.clear();
       vectorMap.clear();
-      recordMetaMap.clear();
-      cacheLoaded = true;
+      chunkFileMap.clear();
+      cache.clear();
+      cacheLoaded = false; // the next index run reuses whatever storage still holds
       if (status !== 'unavailable') {
         status = 'idle';
         lastError = null;
