@@ -347,7 +347,8 @@ export function chunkFile(file, options = {}) {
     const text = lines[ln - 1];
     let start = 0;
     while (start < text.length) {
-      let end = text.length;
+      // Look only a little ahead: re-counting the rest of a minified file is quadratic
+      let end = Math.min(text.length, start + budget * 8);
       while (countTokens(text.slice(start, end)) > budget) {
         end = start + Math.max(1, Math.floor((end - start) / 2));
         if (end - start === 1) break;

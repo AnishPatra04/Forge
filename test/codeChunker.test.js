@@ -92,6 +92,15 @@ describe('token cap', () => {
     assert.equal(parts.map((c) => c.content).join(''), line);
   });
 
+  test('a 500 KB single-line file is chunked quickly', () => {
+    const file = makeFile('data.json', JSON.stringify(Array.from({ length: 60_000 }, (_, i) => `k${i}`)));
+    assert.ok(file.content.length > 450_000);
+    const startedAt = performance.now();
+    const chunks = chunkFile(file);
+    assert.ok(performance.now() - startedAt < 5000, 'splitting must not be quadratic');
+    assert.equal(chunks.map((c) => c.content).join(''), file.content);
+  });
+
   test('a caller cannot raise the cap above what the model reads', () => {
     const file = makeFile('x.css', Array.from({ length: 400 }, () => 'a { b: c; }').join('\n'));
     for (const c of chunkFile(file, { maxTokens: 99999 })) {
