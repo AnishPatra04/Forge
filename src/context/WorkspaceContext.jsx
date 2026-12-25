@@ -20,8 +20,8 @@ import { generateTestSuitePlan } from '../utils/testGenerator.js';
 import { fetchGitHubRepository } from '../utils/githubClient.js';
 import { workspaceStorage } from '../utils/workspaceStorage.js';
 import {
-  retrieveRagContext,
   requestAssistantAnswer,
+  syncWorkspace,
   checkAssistantHealth,
 } from '../utils/ragPipeline.js';
 import {
@@ -135,6 +135,7 @@ export function WorkspaceProvider({ children, vectorIndexFactory = createVectorI
   const searchRequestSeqRef = useRef(0);
   const assistantRequestSeqRef = useRef(0);
   const assistantAbortControllerRef = useRef(null);
+  const syncedWorkspaceRef = useRef({ files: null, workspaceId: null });
   const reviewRequestSeqRef = useRef(0);
   const reviewAbortControllerRef = useRef(null);
   const impactRequestSeqRef = useRef(0);
@@ -1319,30 +1320,31 @@ const removeFile = useCallback(async (fileId) => {
       setAssistantError(null);
 
       try {
-        const rag = await retrieveRagContext({
-          question,
-          files,
-          chunks: searchArtifacts.chunks,
-          bm25Index: searchArtifacts.bm25Index,
-          vectorIndex: getVectorIndex(),
-          conversationHistory: priorHistory,
-        });
+        const ask = async ({ forceSync = false } = {}) => {
+          if (forceSync || syncedWorkspaceRef.current.files !== files) {
+            const { workspaceId } = await syncWorkspace({
+              files,
+              projectName,
+              signal: controller.signal,
+            });
+            syncedWorkspaceRef.current = { files, workspaceId };
+          }
+          return requestAssistantAnswer({
+            question,
+            workspaceId: syncedWorkspaceRef.current.workspaceId,
+            conversationHistory: priorHistory,
+            signal: controller.signal,
+          });
+        };
 
-        if (
-          reqSeq !== assistantRequestSeqRef.current ||
-          epochAtStart !== workspaceEpochRef.current ||
-          controller.signal.aborted
-        ) {
-          return null;
+        let response;
+        try {
+          response = await ask();
+        } catch (err) {
+          // The server restarted or dropped this workspace: send it again, once
+          if (err?.code !== 'WORKSPACE_NOT_INDEXED') throw err;
+          response = await ask({ forceSync: true });
         }
-
-        const response = await requestAssistantAnswer({
-          question,
-          projectName,
-          contextChunks: rag.contextChunks,
-          conversationHistory: priorHistory,
-          signal: controller.signal,
-        });
 
         if (
           reqSeq !== assistantRequestSeqRef.current ||
@@ -1360,10 +1362,14 @@ const removeFile = useCallback(async (fileId) => {
             hour: '2-digit',
             minute: '2-digit',
           }),
-          sources: rag.sources,
+          sources: response.sources,
           citationsUsed: response.citationsUsed,
-          retrievalMode: rag.retrievalMode,
-          semanticUsed: rag.semanticUsed,
+          invalidCitations: response.invalidCitations,
+          uncited: response.uncited,
+          abstained: response.abstained,
+          truncated: response.truncated,
+          semanticUsed: response.retrieval.semanticUsed,
+          reranked: response.retrieval.reranked,
           model: response.model,
           usage: response.usage,
         };
@@ -1385,7 +1391,7 @@ const removeFile = useCallback(async (fileId) => {
         addActivity(
           'search',
           'Asked AI Assistant',
-          `Answered "${question.slice(0, 70)}${question.length > 70 ? '...' : ''}" using ${rag.sources.length} retrieved code chunk${rag.sources.length === 1 ? '' : 's'} (${rag.semanticUsed ? 'Hybrid' : 'Lexical Fallback'}).`
+          `${response.abstained ? 'Declined to answer' : 'Answered'} "${question.slice(0, 70)}${question.length > 70 ? '...' : ''}" using ${response.sources.length} retrieved code chunk${response.sources.length === 1 ? '' : 's'} (${response.retrieval.semanticUsed ? 'Hybrid' : 'Lexical Fallback'}).`
         );
 
         return assistantMessage;
@@ -1424,7 +1430,7 @@ const removeFile = useCallback(async (fileId) => {
         return null;
       }
     },
-    [files, searchArtifacts, projectName, getVectorIndex, addActivity]
+    [files, projectName, addActivity]
   );
 
   const clearTestSuite = useCallback(() => {

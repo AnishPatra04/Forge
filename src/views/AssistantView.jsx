@@ -592,11 +592,17 @@ export function AssistantView() {
                               : 'bg-warning/10 text-warning border-warning/25'
                           }`}
                         >
-                          {msg.semanticUsed
-                            ? 'Hybrid (BM25 + Vector)'
-                            : 'Lexical Fallback (BM25 + AST)'}
+                          {msg.semanticUsed ? 'Hybrid (BM25 + Vector)' : 'Lexical Fallback (BM25)'}
+                          {msg.reranked ? ' · Reranked' : ''}
                         </span>
                       </div>
+
+                      {msg.abstained && (
+                        <p className="inline-flex items-center gap-1.5 text-xs font-semibold text-warning">
+                          <AlertCircle className="w-3.5 h-3.5" />
+                          Not enough evidence to answer
+                        </p>
+                      )}
 
                       {/* Formatted Answer Body */}
                       <FormattedAnswer
@@ -605,12 +611,26 @@ export function AssistantView() {
                         onOpenSource={handleOpenSource}
                       />
 
+                      {!msg.abstained &&
+                        (msg.truncated || msg.uncited || msg.invalidCitations?.length > 0) && (
+                          <ul className="text-[11px] text-warning space-y-0.5">
+                            {msg.truncated && <li>This answer was cut off at the output limit.</li>}
+                            {msg.uncited && <li>This answer cites no source. Check it before relying on it.</li>}
+                            {msg.invalidCitations?.length > 0 && (
+                              <li>
+                                Removed citations that match no retrieved source:{' '}
+                                {msg.invalidCitations.join(', ')}
+                              </li>
+                            )}
+                          </ul>
+                        )}
+
                       {/* Grounded Source Citations */}
                       {msg.sources && msg.sources.length > 0 && (
                         <div className="pt-3 border-t border-border space-y-2">
                           <div className="flex items-center justify-between text-[10px] font-mono uppercase tracking-wider text-muted-foreground">
                             <span>
-                              Sources Retrieved ({msg.sources.length})
+                              {msg.abstained ? 'Closest Matches' : 'Sources Retrieved'} ({msg.sources.length})
                               {citedSet.size > 0 ? ` · ${citedSet.size} directly cited` : ''}
                             </span>
                             <span className="normal-case font-sans text-muted-foreground/80">

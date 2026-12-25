@@ -46,6 +46,43 @@ export function tokenizeForLexicalSearch(text = '', { filterStopWords = false } 
   return filtered.length > 0 ? filtered : combined.filter((tok) => tok.length > 0);
 }
 
+const DOC_TYPE_EXTENSIONS = {
+  code: new Set(['.js', '.jsx', '.ts', '.tsx', '.java', '.py', '.html', '.css']),
+  docs: new Set(['.md']),
+  config: new Set(['.json']),
+};
+
+/**
+ * Builds a predicate for metadata filters. Filters run before scoring, so a filtered
+ * query still returns a full result list. Returns null when nothing is filtered.
+ *
+ * @param {{ pathPrefix?: string|string[], extensions?: string[], docType?: string, modifiedAfter?: number }|null} filters
+ * @returns {((chunk: object) => boolean)|null}
+ */
+export function buildChunkFilter(filters = null) {
+  if (!filters || typeof filters !== 'object') return null;
+  const tests = [];
+
+  const prefixes = [filters.pathPrefix].flat().filter((p) => typeof p === 'string' && p);
+  if (prefixes.length > 0) {
+    tests.push((c) => prefixes.some((p) => (c.filePath || '').startsWith(p)));
+  }
+  const extensions = [filters.extensions].flat().filter((e) => typeof e === 'string' && e);
+  if (extensions.length > 0) {
+    const allowed = new Set(extensions.map((e) => (e.startsWith('.') ? e : `.${e}`).toLowerCase()));
+    tests.push((c) => allowed.has(c.extension));
+  }
+  if (filters.docType) {
+    const allowed = DOC_TYPE_EXTENSIONS[filters.docType];
+    tests.push((c) => Boolean(allowed?.has(c.extension)));
+  }
+  if (Number.isFinite(filters.modifiedAfter)) {
+    tests.push((c) => (c.lastModified || 0) >= filters.modifiedAfter);
+  }
+
+  return tests.length > 0 ? (chunk) => tests.every((test) => test(chunk)) : null;
+}
+
 /**
  * Builds an inverted BM25 index over an array of code chunks.
  *
@@ -95,7 +132,7 @@ export function createBm25Index(chunks = []) {
  * @param {object} [options]
  * @returns {Array<{ chunk: object, score: number, rank: number, matchedTerms: string[] }>}
  */
-export function searchBm25(indexOrChunks, query = '', { limit = 50, k1 = 1.5, b = 0.75 } = {}) {
+export function searchBm25(indexOrChunks, query = '', { limit = 50, k1 = 1.5, b = 0.75, filter = null } = {}) {
   const rawQuery = typeof query === 'string' ? query.trim() : '';
   if (!rawQuery) return [];
 
@@ -112,6 +149,7 @@ export function searchBm25(indexOrChunks, query = '', { limit = 50, k1 = 1.5, b 
   const scored = [];
 
   for (const doc of index.docs) {
+    if (filter && !filter(doc.chunk)) continue;
     let score = 0;
     const matchedTerms = [];
 
@@ -193,7 +231,7 @@ export function searchVectors(
   chunks = [],
   queryVector = null,
   vectorMap = null,
-  { limit = 50, minScore = 0.15 } = {}
+  { limit = 50, minScore = 0.15, filter = null } = {}
 ) {
   if (!queryVector || !vectorMap || chunks.length === 0) {
     return [];
@@ -201,6 +239,7 @@ export function searchVectors(
 
   const scored = [];
   for (const chunk of chunks) {
+    if (filter && !filter(chunk)) continue;
     const chunkVec = vectorMap.get(chunk.chunkId);
     if (!chunkVec) continue;
     const score = cosineSimilarity(queryVector, chunkVec);
@@ -283,16 +322,18 @@ export function retrieveRelevantChunks(filesList = [], query = '', options = {})
     queryVector = null,
     vectorMap = null,
     rrfK = 60,
+    filters = null,
   } = options;
+  const filter = buildChunkFilter(filters);
 
   const chunks = providedChunks || chunkWorkspaceFiles(filesList);
   if (chunks.length === 0) return [];
 
   const lexicalHits =
-    mode !== 'semantic' ? searchBm25(providedIndex || chunks, raw, { limit: Math.max(30, limit * 2) }) : [];
+    mode !== 'semantic' ? searchBm25(providedIndex || chunks, raw, { limit: Math.max(30, limit * 2), filter }) : [];
   const semanticHits =
     mode !== 'keyword'
-      ? searchVectors(chunks, queryVector, vectorMap, { limit: Math.max(30, limit * 2) })
+      ? searchVectors(chunks, queryVector, vectorMap, { limit: Math.max(30, limit * 2), filter })
       : [];
 
   const matchedTermsByChunk = new Map();

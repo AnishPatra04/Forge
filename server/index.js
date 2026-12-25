@@ -1,7 +1,16 @@
 import 'dotenv/config';
+import { randomUUID } from 'node:crypto';
+import { realpathSync } from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import express from 'express';
 import { generateGeminiAnswer, getGeminiConfig, GeminiApiError } from './geminiClient.js';
-import { buildRagPromptPayload, extractReferencedCitations } from './ragPrompt.js';
+import { answerQuestion, DEFAULT_MIN_RERANK_SCORE } from './answer.js';
+import { createRateLimiter } from './rateLimit.js';
+import { createRequestLog } from './requestLog.js';
+import { createEmbeddingCache } from './retrieval/embeddingCache.js';
+import { createLocalModels } from './retrieval/models.js';
+import { createWorkspaceStore, WorkspaceError } from './retrieval/workspaceIndex.js';
 import {
   buildFileReviewPrompt,
   buildBatchReviewPrompt,
@@ -15,17 +24,64 @@ import {
 
 const MAX_QUESTION_CHARS = 2000;
 
-export function createApp() {
+const DATA_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', '.forge');
+const LOCAL_HOSTNAMES = new Set(['localhost', '127.0.0.1', '[::1]']);
+
+function createDefaultDeps() {
+  const models = createLocalModels({ cacheDir: DATA_DIR });
+  const cache = createEmbeddingCache({
+    dir: DATA_DIR,
+    modelId: models.embeddingModelId,
+    dimensions: models.dimensions,
+  });
+  const minScore = Number.parseFloat(process.env.FORGE_MIN_RERANK_SCORE || '');
+  return {
+    models,
+    store: createWorkspaceStore({ models, cache }),
+    generate: generateGeminiAnswer,
+    logRequest: createRequestLog({ dir: DATA_DIR }),
+    rateLimit: createRateLimiter(),
+    minRerankScore: Number.isFinite(minScore) ? minScore : DEFAULT_MIN_RERANK_SCORE,
+  };
+}
+
+/** Aborts upstream work when the browser cancels or disconnects. */
+function abortOnDisconnect(res) {
+  const controller = new AbortController();
+  res.once('close', () => {
+    if (!res.writableFinished) controller.abort();
+  });
+  return controller.signal;
+}
+
+/**
+ * @param {object} [overrides] - Replace any default dependency, e.g. in tests
+ */
+export function createApp(overrides = {}) {
+  const { models, store, generate, logRequest, rateLimit, minRerankScore } = {
+    ...createDefaultDeps(),
+    ...overrides,
+  };
   const app = express();
 
-  app.use(express.json({ limit: '512kb' }));
+  // The server holds source code, so refuse names other than this machine's own. Without
+  // this, a website could point its domain at 127.0.0.1 and read responses (DNS rebinding).
+  app.use((req, res, next) => {
+    const hostname = (req.headers.host || '').replace(/:\d+$/, '').toLowerCase();
+    if (LOCAL_HOSTNAMES.has(hostname) || process.env.HOST) return next();
+    return res.status(403).json({
+      ok: false,
+      code: 'FORBIDDEN_HOST',
+      error: 'The FORGE API only accepts requests from this computer.',
+    });
+  });
 
   // Allow local frontend access if called directly without Vite proxy
   app.use((req, res, next) => {
     const origin = req.headers.origin;
     if (origin && /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin)) {
       res.setHeader('Access-Control-Allow-Origin', origin);
-      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, OPTIONS');
       res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
     }
     if (req.method === 'OPTIONS') {
@@ -33,6 +89,10 @@ export function createApp() {
     }
     return next();
   });
+
+  // Only the workspace upload may be large
+  app.use('/api/workspace', express.json({ limit: '40mb' }));
+  app.use(express.json({ limit: '512kb' }));
 
   app.get('/api/health', (_req, res) => {
     const { isConfigured, model } = getGeminiConfig();
@@ -42,8 +102,10 @@ export function createApp() {
       provider: 'google-gemini',
       model,
       geminiConfigured: isConfigured,
+      localModels: models.status(),
       endpoints: [
         '/api/health',
+        '/api/workspace',
         '/api/assistant/ask',
         '/api/review/file',
         '/api/review/project-batch',
@@ -52,72 +114,107 @@ export function createApp() {
     });
   });
 
-  app.post('/api/assistant/ask', async (req, res) => {
-    const {
-      question,
-      projectName = 'Active Workspace',
-      contextChunks = [],
-      conversationHistory = [],
-    } = req.body || {};
-
-    if (typeof question !== 'string' || !question.trim()) {
-      return res.status(400).json({
-        ok: false,
-        code: 'INVALID_REQUEST',
-        error: 'A non-empty "question" string is required.',
-      });
-    }
-
-    if (question.trim().length > MAX_QUESTION_CHARS) {
-      return res.status(400).json({
-        ok: false,
-        code: 'QUESTION_TOO_LONG',
-        error: `Question exceeds maximum length of ${MAX_QUESTION_CHARS} characters.`,
-      });
-    }
-
-    if (!Array.isArray(contextChunks)) {
-      return res.status(400).json({
-        ok: false,
-        code: 'INVALID_REQUEST',
-        error: '"contextChunks" must be an array.',
-      });
-    }
-
-    if (!Array.isArray(conversationHistory)) {
-      return res.status(400).json({
-        ok: false,
-        code: 'INVALID_REQUEST',
-        error: '"conversationHistory" must be an array.',
-      });
-    }
-
+  app.put('/api/workspace', (req, res) => {
+    const { files, projectName } = req.body || {};
     try {
-      const { systemInstruction, contents, sanitizedChunks } = buildRagPromptPayload({
-        question,
+      const { workspace, reused } = store.upsert({
+        files,
         projectName: typeof projectName === 'string' ? projectName.slice(0, 120) : 'Active Workspace',
-        contextChunks,
-        conversationHistory,
       });
-
-      const result = await generateGeminiAnswer({
-        systemInstruction,
-        contents,
-      });
-
-      const citationsUsed = extractReferencedCitations(result.text, sanitizedChunks);
-
+      models.preload();
       return res.json({
         ok: true,
-        answer: result.text,
-        model: result.model,
-        finishReason: result.finishReason,
-        usage: result.usage,
-        citationsUsed,
-        contextChunkCount: sanitizedChunks.length,
+        workspaceId: workspace.id,
+        reused,
+        fileCount: workspace.files.length,
+        chunkCount: workspace.chunks.length,
+        embedding: workspace.embedding,
       });
     } catch (err) {
-      if (err instanceof GeminiApiError) {
+      if (err instanceof WorkspaceError) {
+        return res.status(err.status).json({ ok: false, code: err.code, error: err.message });
+      }
+      console.error('[FORGE Workspace] Unexpected error:', err);
+      return res.status(500).json({
+        ok: false,
+        code: 'INTERNAL_ERROR',
+        error: 'Unexpected server error while indexing the workspace.',
+      });
+    }
+  });
+
+  app.post('/api/assistant/ask', rateLimit, async (req, res) => {
+    const { question, workspaceId, conversationHistory = [], filters = null } = req.body || {};
+    const invalid = (code, error) => res.status(400).json({ ok: false, code, error });
+
+    if (typeof question !== 'string' || !question.trim()) {
+      return invalid('INVALID_REQUEST', 'A non-empty "question" string is required.');
+    }
+    if (question.trim().length > MAX_QUESTION_CHARS) {
+      return invalid(
+        'QUESTION_TOO_LONG',
+        `Question exceeds maximum length of ${MAX_QUESTION_CHARS} characters.`
+      );
+    }
+    if (req.body.contextChunks !== undefined) {
+      return invalid(
+        'CONTEXT_NOT_ACCEPTED',
+        '"contextChunks" is no longer accepted. Send the files to PUT /api/workspace and pass "workspaceId".'
+      );
+    }
+    if (!Array.isArray(conversationHistory)) {
+      return invalid('INVALID_REQUEST', '"conversationHistory" must be an array.');
+    }
+    if (filters !== null && (typeof filters !== 'object' || Array.isArray(filters))) {
+      return invalid('INVALID_REQUEST', '"filters" must be an object.');
+    }
+
+    const workspace = typeof workspaceId === 'string' ? store.get(workspaceId) : null;
+    if (!workspace) {
+      return res.status(409).json({
+        ok: false,
+        code: 'WORKSPACE_NOT_INDEXED',
+        error: 'This workspace is not indexed on the server. Send it to PUT /api/workspace first.',
+      });
+    }
+
+    const requestId = randomUUID();
+    const base = { requestId, route: 'assistant.ask', workspaceId, question: question.trim() };
+    const startedAt = performance.now();
+    try {
+      const result = await answerQuestion(
+        { workspace, question, conversationHistory, filters, signal: abortOnDisconnect(res) },
+        { models, generate, minRerankScore }
+      );
+      logRequest({
+        ...base,
+        ok: true,
+        abstained: result.abstained,
+        abstainReason: result.abstainReason,
+        requestedModel: result.requestedModel,
+        model: result.model,
+        usage: result.usage,
+        timings: result.timings,
+        retrieval: result.retrieval,
+        chunks: result.sources.map((s) => ({
+          chunkId: s.chunkId,
+          score: s.score,
+          rerankScore: s.rerankScore,
+        })),
+        citationsUsed: result.citationsUsed,
+        invalidCitations: result.invalidCitations,
+        truncated: result.truncated,
+      });
+      return res.json({ ok: true, requestId, ...result });
+    } catch (err) {
+      const known = err instanceof GeminiApiError;
+      logRequest({
+        ...base,
+        ok: false,
+        code: known ? err.code : 'INTERNAL_ERROR',
+        timings: { totalMs: Math.round(performance.now() - startedAt) },
+      });
+      if (known) {
         return res.status(err.status).json({
           ok: false,
           code: err.code,
@@ -135,7 +232,7 @@ export function createApp() {
     }
   });
 
-  app.post('/api/review/file', async (req, res) => {
+  app.post('/api/review/file', rateLimit, async (req, res) => {
     const {
       file,
       scope = null,
@@ -190,7 +287,7 @@ export function createApp() {
           projectName: typeof projectName === 'string' ? projectName.slice(0, 120) : 'Active Workspace',
         });
 
-      const result = await generateGeminiAnswer({
+      const result = await generate({
         systemInstruction,
         contents,
         temperature: 0.15,
@@ -241,7 +338,7 @@ export function createApp() {
     }
   });
 
-  app.post('/api/review/project-batch', async (req, res) => {
+  app.post('/api/review/project-batch', rateLimit, async (req, res) => {
     const { files = [], projectName = 'Active Workspace' } = req.body || {};
 
     if (!Array.isArray(files) || files.length === 0) {
@@ -277,7 +374,7 @@ export function createApp() {
         projectName: typeof projectName === 'string' ? projectName.slice(0, 120) : 'Active Workspace',
       });
 
-      const result = await generateGeminiAnswer({
+      const result = await generate({
         systemInstruction,
         contents,
         temperature: 0.15,
@@ -325,7 +422,7 @@ export function createApp() {
     }
   });
 
-  app.post('/api/impact/analyze', async (req, res) => {
+  app.post('/api/impact/analyze', rateLimit, async (req, res) => {
     const {
       proposedChange,
       projectName = 'Active Workspace',
@@ -373,7 +470,7 @@ export function createApp() {
         existingTests: Array.isArray(existingTests) ? existingTests : [],
       });
 
-      const result = await generateGeminiAnswer({
+      const result = await generate({
         systemInstruction,
         contents,
         temperature: 0.15,
@@ -463,17 +560,24 @@ export function createApp() {
 }
 
 // Start server only when executed directly
+// (compared without case because Windows drive letters vary: c: and C:)
+const realPath = (p) => realpathSync(p).toLowerCase();
 const isDirectRun =
-  process.argv[1] &&
-  import.meta.url.endsWith(process.argv[1].replace(/\\/g, '/').split('/').pop());
+  process.argv[1] && realPath(process.argv[1]) === realPath(fileURLToPath(import.meta.url));
 
 if (isDirectRun) {
   const port = Number.parseInt(process.env.PORT || '3001', 10) || 3001;
+  // This machine only, unless HOST says otherwise: there is no login
+  const host = process.env.HOST || '127.0.0.1';
   const app = createApp();
   const { isConfigured, model } = getGeminiConfig();
 
-  app.listen(port, () => {
-    console.log(`[FORGE API] Listening on http://localhost:${port}`);
+  app.listen(port, host, (err) => {
+    if (err) {
+      console.error(`[FORGE API] Could not listen on ${host}:${port}: ${err.message}`);
+      process.exit(1);
+    }
+    console.log(`[FORGE API] Listening on http://${host}:${port}`);
     console.log(
       `[FORGE API] Gemini model: ${model} | API key configured: ${isConfigured ? 'yes' : 'NO (set GEMINI_API_KEY in .env)'}`
     );
